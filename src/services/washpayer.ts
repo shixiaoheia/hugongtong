@@ -269,7 +269,7 @@ async function wpRequest<T>(
   } = {},
 ): Promise<T> {
   const envelope = await wpEnvelope<T>(token, path, options)
-  if (envelope.result === 0) {
+  if (envelope.result !== 1) {
     throw new WashpayerError(envelope.description || '操作失败')
   }
   return (envelope.payload ?? {}) as T
@@ -311,6 +311,9 @@ async function wpEnvelope<T>(
   if (!res.ok) {
     throw new WashpayerError(json?.description || `充电服务返回 ${res.status}`, res.status)
   }
+  if (json && typeof json === 'object' && typeof (json.result as unknown) === 'string' && /^-?\d+$/.test(String(json.result))) {
+    json.result = Number(json.result)
+  }
   if (!json || typeof json !== 'object' || !Number.isInteger(json.result)) {
     throw new WashpayerError('充电服务响应缺少有效结果码，请先查询服务状态。', res.status)
   }
@@ -318,7 +321,12 @@ async function wpEnvelope<T>(
 }
 
 export async function wpUserInfo(token: string, logicalCode = ''): Promise<WpUserInfo> {
-  return wpRequest<WpUserInfo>(token, '/user/userInfo', { query: { logicalCode } })
+  const info = await wpRequest<WpUserInfo>(token, '/user/userInfo', { query: { logicalCode } })
+  if (!info || typeof info !== 'object' || Array.isArray(info) ||
+      ![info.userId, info.phone].some((value) => (typeof value === 'string' || typeof value === 'number') && String(value).trim() !== '' && String(value) !== '0')) {
+    throw new WashpayerError('充电用户响应缺少账号标识，请重新登录。')
+  }
+  return info
 }
 
 export async function wpBalance(

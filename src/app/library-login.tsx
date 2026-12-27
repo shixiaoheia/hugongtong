@@ -153,7 +153,13 @@ export default function LibraryLoginScreen() {
 
   const armLibspFallback = (ms = 16000) => {
     if (libspTimerRef.current) clearTimeout(libspTimerRef.current)
-    libspTimerRef.current = setTimeout(() => finish(), ms)
+    libspTimerRef.current = setTimeout(() => {
+      if (doneRef.current || libspReadyRef.current) return
+      chaoxingDoneRef.current = false
+      setLoading(false)
+      setSyncNote('尚未确认图书馆登录态')
+      setError('借阅服务登录未确认，请在校园网内重新加载或通过官方页面登录。')
+    }, ms)
   }
 
   const armLibspProbe = () => {

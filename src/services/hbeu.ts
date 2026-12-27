@@ -111,7 +111,7 @@ export async function sessionFromAccessToken(rawToken: string): Promise<HbeuSess
         return null
       }),
     ])
-    if (user === null && cards === null) {
+    if (!user && !(cards && cards.some((card) => Boolean(card && (asText(card.account) || asText(card.sno)))))) {
       throw new HbeuError('无法验证一卡通登录状态，请检查校园网络后重试。')
     }
     if (user) {
@@ -186,6 +186,7 @@ async function hbeuRaw(
   if (!res.ok) {
     throw new HbeuError(`一卡通校园服务请求失败（${res.status}）。`, res.status)
   }
+  if (!json || typeof json !== 'object' || Array.isArray(json)) throw new HbeuError('一卡通服务响应格式异常。', res.status)
   const envelope = json as { code?: number | string; msg?: string; message?: string; success?: boolean }
   const code = envelope && (typeof envelope.code === 'number' || (typeof envelope.code === 'string' && /^\d+$/.test(envelope.code)))
     ? Number(envelope.code) : undefined
@@ -214,7 +215,7 @@ export async function fetchHbeuCards(session: HbeuSession): Promise<HbeuCard[]> 
     data?: { card?: HbeuCard[] }
   }
   if (!Array.isArray(json.data?.card)) throw new HbeuError('一卡通卡包响应格式异常。')
-  return json.data.card
+  return json.data.card.filter((card) => card && typeof card === 'object' && (asText(card.account) || asText(card.sno)))
 }
 
 export function cardBalance(card: HbeuCard): number {
@@ -230,7 +231,9 @@ export async function fetchHbeuUser(session: HbeuSession): Promise<Record<string
   const json = (await hbeuRaw(session, '/berserker-base/user')) as {
     data?: Record<string, unknown>
   }
-  if (!json.data || typeof json.data !== 'object' || Array.isArray(json.data)) throw new HbeuError('一卡通用户响应格式异常。')
+  if (!json.data || typeof json.data !== 'object' || Array.isArray(json.data) ||
+      ![json.data.id, json.data.userId, json.data.sno, json.data.account, json.data.studentNo, json.data.userName, json.data.username]
+        .some((value) => asText(value) !== '' && asText(value) !== '0')) throw new HbeuError('一卡通用户响应缺少账号标识。')
   return json.data
 }
 

@@ -258,12 +258,6 @@ export function UtilityProvider({ children }: { children: ReactNode }) {
   >({})
 
   useEffect(() => {
-    hbeuRef.current = hbeu
-  }, [hbeu])
-  useEffect(() => {
-    qzhqRef.current = qzhq
-  }, [qzhq])
-  useEffect(() => {
     activeRef.current = active
   }, [active])
   useEffect(() => {
@@ -292,12 +286,12 @@ export function UtilityProvider({ children }: { children: ReactNode }) {
         await Promise.all([
           secretStorage.getItem(QZHQ_KEY),
           secretStorage.getItem(HBEU_KEY),
-          AsyncStorage.getItem(DEVICES_KEY),
-          AsyncStorage.getItem(ROOM_KEY),
-          AsyncStorage.getItem(EHALL_KEY),
-          AsyncStorage.getItem(PROVIDER_KEY),
-          L.loadLife798Session(),
-          AsyncStorage.getItem(ELEC_METERS_KEY),
+          AsyncStorage.getItem(DEVICES_KEY).catch(() => null),
+          AsyncStorage.getItem(ROOM_KEY).catch(() => null),
+          AsyncStorage.getItem(EHALL_KEY).catch(() => null),
+          AsyncStorage.getItem(PROVIDER_KEY).catch(() => null),
+          L.loadLife798Session().catch(() => null),
+          AsyncStorage.getItem(ELEC_METERS_KEY).catch(() => null),
         ])
       if (cancelled) return
       setEhallLogged(storedEhall === '1')
@@ -308,17 +302,25 @@ export function UtilityProvider({ children }: { children: ReactNode }) {
         setLife798Loading(true)
       }
 
-      if (storedQ) {
+      if (storedQ && qzhqGeneration.current === 0) {
         try {
-          setQzhq(JSON.parse(storedQ) as Q.QzhqSession)
+          const value = JSON.parse(storedQ) as Q.QzhqSession
+          if (!value || typeof value.loginCode !== 'string' || !value.loginCode.trim()) throw new Error('invalid stored session')
+          qzhqRef.current = value
+          setQzhq(value)
         } catch {
+          qzhqRef.current = null
           setQzhq(null)
         }
       }
-      if (storedH) {
+      if (storedH && hbeuGeneration.current === 0) {
         try {
-          setHbeu(JSON.parse(storedH) as H.HbeuSession)
+          const value = JSON.parse(storedH) as H.HbeuSession
+          if (!value || typeof value.access_token !== 'string' || !value.access_token.trim()) throw new Error('invalid stored session')
+          hbeuRef.current = value
+          setHbeu(value)
         } catch {
+          hbeuRef.current = null
           setHbeu(null)
         }
       }
@@ -354,8 +356,12 @@ export function UtilityProvider({ children }: { children: ReactNode }) {
     setQzhq(null)
     setBills([])
     setStatuses({})
+    activeRef.current = {}
+    setActive({})
+    setLastResult(null)
+    stopGuardsRef.current = {}
     setQzhqError('趣智登录已过期，请重新登录。')
-    await secretStorage.removeItem(QZHQ_KEY).catch(() => undefined)
+    await secretStorage.removeItem(QZHQ_KEY).catch((err) => setQzhqError(err instanceof Error ? err.message : '本地登录凭据清除失败'))
   }, [])
 
   const sendCode = useCallback(async (phone: string) => {
@@ -366,11 +372,19 @@ export function UtilityProvider({ children }: { children: ReactNode }) {
   const loginQzhq = useCallback(async (phone: string, code: string) => {
     setQzhqError(null)
     const generation = ++qzhqGeneration.current
+    setBillsLoading(false)
     const session = await Q.smsLoginQzhq(phone, code)
+    if (generation !== qzhqGeneration.current) return
+    await secretStorage.setItem(QZHQ_KEY, JSON.stringify(session))
     if (generation !== qzhqGeneration.current) return
     qzhqRef.current = session
     setQzhq(session)
-    await secretStorage.setItem(QZHQ_KEY, JSON.stringify(session)).catch(() => undefined)
+    setBills([])
+    setStatuses({})
+    activeRef.current = {}
+    setActive({})
+    setLastResult(null)
+    stopGuardsRef.current = {}
   }, [])
 
   const logoutQzhq = useCallback(async () => {
@@ -380,26 +394,29 @@ export function UtilityProvider({ children }: { children: ReactNode }) {
     setQzhq(null)
     setBills([])
     setStatuses({})
+    activeRef.current = {}
     setActive({})
+    setLastResult(null)
     stopGuardsRef.current = {}
     setQzhqError(null)
-    await secretStorage.removeItem(QZHQ_KEY).catch(() => undefined)
+    await secretStorage.removeItem(QZHQ_KEY).catch((err) => setQzhqError(err instanceof Error ? err.message : '本地登录凭据清除失败'))
   }, [])
 
   const refreshBills = useCallback(async () => {
     const session = qzhqRef.current
+    const generation = qzhqGeneration.current
     if (!session) return
     setBillsLoading(true)
     try {
       const list = await Q.fetchAllQzhqBills(session, 0)
-      if (qzhqRef.current === session) setBills(list)
+      if (qzhqRef.current === session && qzhqGeneration.current === generation) setBills(list)
     } catch (err) {
-      if (qzhqRef.current !== session) return
+      if (qzhqRef.current !== session || qzhqGeneration.current !== generation) return
       if (err instanceof Q.QzhqError && err.code === 8) {
         await clearQzhqSession()
       }
     } finally {
-      if (qzhqRef.current === session) setBillsLoading(false)
+      if (qzhqRef.current === session && qzhqGeneration.current === generation) setBillsLoading(false)
     }
   }, [clearQzhqSession])
 
@@ -437,7 +454,7 @@ export function UtilityProvider({ children }: { children: ReactNode }) {
           setCardLoading(false)
           setElecLoading(false)
           setCardError('一卡通校园服务登录已过期，请重新登录。')
-          void secretStorage.removeItem(HBEU_KEY).catch(() => undefined)
+          void secretStorage.removeItem(HBEU_KEY).catch((err) => setCardError(err instanceof Error ? err.message : '本地登录凭据清除失败'))
           setCard(null)
           elecDataRef.current = {}
           elecErrorsRef.current = {}
@@ -539,7 +556,9 @@ export function UtilityProvider({ children }: { children: ReactNode }) {
   }, [runHbeu])
 
   const loginHbeu = useCallback(async (session: H.HbeuSession) => {
-    hbeuGeneration.current++
+    const generation = ++hbeuGeneration.current
+    await secretStorage.setItem(HBEU_KEY, JSON.stringify(session))
+    if (generation !== hbeuGeneration.current) return
     setCard(null)
     setOrders([])
     setChargeUser(null)
@@ -550,7 +569,6 @@ export function UtilityProvider({ children }: { children: ReactNode }) {
     setHbeu(session)
     hbeuRef.current = session
     setCardError(null)
-    await secretStorage.setItem(HBEU_KEY, JSON.stringify(session)).catch(() => undefined)
   }, [])
 
   const logoutHbeu = useCallback(async () => {
@@ -567,7 +585,7 @@ export function UtilityProvider({ children }: { children: ReactNode }) {
     setOrders([])
     setChargeUser(null)
     setCardError(null)
-    await secretStorage.removeItem(HBEU_KEY).catch(() => undefined)
+    await secretStorage.removeItem(HBEU_KEY).catch((err) => setCardError(err instanceof Error ? err.message : '本地登录凭据清除失败'))
   }, [])
 
   const loginEhall = useCallback(async () => {
@@ -893,6 +911,7 @@ export function UtilityProvider({ children }: { children: ReactNode }) {
     async (slot: UtilitySlot) => {
       const device = devicesRef.current[slot]
       const session = qzhqRef.current
+      const generation = qzhqGeneration.current
       if (!device) return
       if (!session) {
         setStatuses((prev) => ({
@@ -903,6 +922,7 @@ export function UtilityProvider({ children }: { children: ReactNode }) {
       }
       try {
         const rawStatus = await Q.fetchQzhqDeviceStatus(device.snCode, session)
+        if (qzhqRef.current !== session || qzhqGeneration.current !== generation || devicesRef.current[slot]?.snCode !== device.snCode) return
         const guard = stopGuardsRef.current[slot]
         const recentlyStopped =
           Boolean(guard) &&
@@ -957,6 +977,7 @@ export function UtilityProvider({ children }: { children: ReactNode }) {
           },
         }))
       } catch (err) {
+        if (qzhqRef.current !== session || qzhqGeneration.current !== generation || devicesRef.current[slot]?.snCode !== device.snCode) return
         if (err instanceof Q.QzhqError && err.code === 8) {
           await clearQzhqSession()
           return
@@ -1000,12 +1021,14 @@ export function UtilityProvider({ children }: { children: ReactNode }) {
   const bindDevice = useCallback(
     async (slot: UtilitySlot, qrText: string): Promise<BoundDevice> => {
       const session = qzhqRef.current
+      const generation = qzhqGeneration.current
       if (!session) throw new Q.QzhqError('请先登录趣智账号，再扫码绑定设备。', 8)
       const parsed = Q.parseQzhqQr(qrText)
       if (!parsed) {
         throw new Q.QzhqError('不是趣智设备二维码（应以 KLCXKJ-Water 开头）。')
       }
       const info = await Q.findQzhqDevice(parsed.mac, session)
+      if (qzhqRef.current !== session || qzhqGeneration.current !== generation) throw new Q.QzhqError('趣智账号已切换，请重新操作。')
       if (!info) throw new Q.QzhqError('没有找到这台设备，请确认二维码是否为宿舍水表/饮水机。')
       const meta = SLOT_META[slot]
       const isShowerMeter = info.Dsbtypeid === 4
@@ -1076,9 +1099,13 @@ export function UtilityProvider({ children }: { children: ReactNode }) {
   const startWater = useCallback(
     async (slot: UtilitySlot) => {
       const session = qzhqRef.current
+      const generation = qzhqGeneration.current
       if (!session) throw new Q.QzhqError('请先登录趣智账号。', 8)
       const device = devicesRef.current[slot]
       if (!device) throw new Q.QzhqError('请先扫码绑定设备。')
+      const ensureCurrent = () => {
+        if (qzhqRef.current !== session || qzhqGeneration.current !== generation || devicesRef.current[slot]?.snCode !== device.snCode) throw new Q.QzhqError('账号或设备已切换；如操作已提交，请在原账号确认订单状态。')
+      }
       if (activeRef.current[slot]) return
       delete stopGuardsRef.current[slot]
       const startedAt = Date.now()
@@ -1090,10 +1117,13 @@ export function UtilityProvider({ children }: { children: ReactNode }) {
       })
       try {
         await Q.startQzhqWater(device.snCode, session)
+        ensureCurrent()
         let timeIds: string | undefined
         for (let i = 0; i < 12; i += 1) {
           await sleep(i === 0 ? 800 : 1300)
+          ensureCurrent()
           const raw = await Q.fetchQzhqDeviceStatus(device.snCode, session)
+          ensureCurrent()
           if (raw.state === 'mine' && raw.timeIds) {
             timeIds = raw.timeIds
             setStatuses((prev) => ({
@@ -1108,6 +1138,7 @@ export function UtilityProvider({ children }: { children: ReactNode }) {
         }
         if (!timeIds) {
           const raw = await Q.fetchQzhqDeviceStatus(device.snCode, session)
+          ensureCurrent()
           if (raw.state === 'mine' && raw.timeIds) timeIds = raw.timeIds
         }
         if (!timeIds) {
@@ -1122,6 +1153,7 @@ export function UtilityProvider({ children }: { children: ReactNode }) {
           return next
         })
       } catch (err) {
+        ensureCurrent()
         setActive((prev) => {
           const next = { ...prev }
           delete next[slot]
@@ -1138,13 +1170,18 @@ export function UtilityProvider({ children }: { children: ReactNode }) {
   const stopWater = useCallback(
     async (slot: UtilitySlot): Promise<WaterResult> => {
       const session = qzhqRef.current
+      const generation = qzhqGeneration.current
       if (!session) throw new Q.QzhqError('请先登录趣智账号。', 8)
       const device = devicesRef.current[slot]
       const currentActive = activeRef.current[slot]
       if (!device) throw new Q.QzhqError('设备未绑定。')
+      const ensureCurrent = () => {
+        if (qzhqRef.current !== session || qzhqGeneration.current !== generation || devicesRef.current[slot]?.snCode !== device.snCode) throw new Q.QzhqError('账号或设备已切换；如操作已提交，请在原账号确认订单状态。')
+      }
       let timeIds = currentActive?.timeIds
       if (!timeIds) {
         const raw = await Q.fetchQzhqDeviceStatus(device.snCode, session)
+          ensureCurrent()
         if (raw.state === 'mine' && raw.timeIds) timeIds = raw.timeIds
       }
       if (!timeIds) {
@@ -1161,14 +1198,18 @@ export function UtilityProvider({ children }: { children: ReactNode }) {
         },
       }))
       try {
+        ensureCurrent()
         await Q.closeQzhqOrder(device.snCode, timeIds, session)
+        ensureCurrent()
         let idle = false
         for (let i = 0; i < 16; i += 1) {
           await sleep(i === 0 ? 300 : i < 6 ? 500 : 900)
+          ensureCurrent()
           const [rstRes, statusRes] = await Promise.allSettled([
             Q.fetchQzhqCloseOrderRst(device.snCode, timeIds, session),
             Q.fetchQzhqDeviceStatus(device.snCode, session),
           ])
+          ensureCurrent()
           if (rstRes.status === 'fulfilled' && rstRes.value.closed) {
             idle = true
             break
@@ -1182,7 +1223,9 @@ export function UtilityProvider({ children }: { children: ReactNode }) {
         const consumeAttempts = idle ? 8 : 4
         for (let i = 0; i < consumeAttempts; i += 1) {
           await sleep(i === 0 ? 180 : 700)
+          ensureCurrent()
           consume = await Q.fetchQzhqConsume(device.snCode, timeIds, session)
+          ensureCurrent()
           if (consume.upMoney > 0) break
           if (consume.fishTime && i >= 2) break
         }
@@ -1212,6 +1255,7 @@ export function UtilityProvider({ children }: { children: ReactNode }) {
         void refreshBills()
         return result
       } catch (err) {
+        ensureCurrent()
         setActive((prev) => ({
           ...prev,
           [slot]: {

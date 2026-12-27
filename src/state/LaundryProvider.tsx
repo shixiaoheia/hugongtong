@@ -9,7 +9,7 @@ import {
   useState,
   type ReactNode,
 } from 'react'
-import { alipayResultMessage, payWithAlipay } from '../services/alipay'
+import { alipayResultMessage, isAlipayAvailable, payWithAlipay } from '../services/alipay'
 import * as S from '../services/shehuitong'
 import * as U from '../services/ujing'
 
@@ -415,11 +415,17 @@ export function LaundryProvider({ children }: { children: ReactNode }) {
     const session = ujingSessionRef.current
     const order = ujingOrderRef.current
     if (!session || !order) return
+    if (!isAlipayAvailable()) {
+      setUjingError('当前安装包未集成支付宝支付，请使用已集成支付能力的版本或官方应用完成订单。')
+      return
+    }
     setUjingBusy('pay')
     setUjingError(null)
     try {
       const orderInfo = await U.getUjingPaymentOrderInfo(session, order.orderId)
+      if (ujingSessionRef.current !== session || ujingOrderRef.current?.orderId !== order.orderId) return
       const result = await payWithAlipay(orderInfo)
+      if (ujingSessionRef.current !== session || ujingOrderRef.current?.orderId !== order.orderId) return
       if (result.resultStatus === '6001') {
         setUjingError('已取消支付')
         return

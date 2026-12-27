@@ -70,7 +70,7 @@ test('failed secure migration preserves old token; never writes new token in cle
   const old=storage({x:'legacy'}),secure=storage()
   secure.setItem=async()=>{throw Error('secure storage unavailable')}
   const s=createMigratedSecretStore(secure,old)
-  assert.equal(await s.getItem('x'),'legacy')
+  assert.equal(await s.getItem('x'),null) // fail closed when secure migration fails
   await assert.rejects(s.setItem('x','new'))
   assert.equal(old.map.get('x'),'legacy')
 })
@@ -99,4 +99,34 @@ test('GitHub release downloads must belong to exact fork and release', () => {
   assert.ok(isGithubReleaseAsset('https://github.com'+path,'shixiaoheia/hugongtong','v1.1.1','app.apk'))
   for(const base of ['http://github.com','https://github.com.evil.test','https://evil.test']) assert.ok(!isGithubReleaseAsset(base+path,'shixiaoheia/hugongtong','v1.1.1','app.apk'))
   assert.ok(!isGithubReleaseAsset('https://github.com'+path.replace('shixiaoheia','Hiroshi2233'),'shixiaoheia/hugongtong','v1.1.1','app.apk'))
+})
+
+test('failed secure deletion cannot resurrect a logged-out account after restart', async () => {
+  const old=storage(),secure=storage({x:'old-account'})
+  secure.removeItem=async()=>{throw Error('delete failed')}
+  const first=createMigratedSecretStore(secure,old)
+  await first.removeItem('x')
+  const restarted=createMigratedSecretStore(secure,old)
+  assert.equal(await restarted.getItem('x'),null)
+  await restarted.setItem('x','new-account')
+  assert.equal(await restarted.getItem('x'),'new-account')
+})
+test('transient secure read failure never overwrites new token with stale plaintext', async () => {
+  const old=storage({x:'stale'}),secure=storage({x:'current'})
+  const real=secure.getItem
+  let fail=true
+  secure.getItem=async(k)=>{if(fail){fail=false;throw Error('unavailable')}return real(k)}
+  const s=createMigratedSecretStore(secure,old)
+  assert.equal(await s.getItem('x'),null)
+  assert.equal(secure.map.get('x'),'current')
+  assert.equal(await s.getItem('x'),'current')
+  assert.ok(!old.map.has('x'))
+})
+test('failed marker and secret deletion is reported explicitly', async () => {
+  const old=storage(), secure=storage({x:'old'})
+  old.setItem=async()=>{throw Error('marker failed')}
+  secure.removeItem=async()=>{throw Error('delete failed')}
+  const s=createMigratedSecretStore(secure,old)
+  await assert.rejects(s.removeItem('x'),/无法确认/)
+  assert.equal(await s.getItem('x'),null)
 })

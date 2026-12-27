@@ -1,4 +1,4 @@
-import { isHbeuPortalUrl } from '../utils/serviceLinks'
+import { isHbeuPortalUrl, parseWebUrl } from '../utils/serviceLinks'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { AppState, StyleSheet, View } from 'react-native'
 import { WebView, type WebViewMessageEvent, type WebViewNavigation } from 'react-native-webview'
@@ -182,6 +182,9 @@ function EhallTimetableBridge() {
         return
       }
       if (msg.type !== 'zk-kb') return
+      const sourceUrl = parseWebUrl(event.nativeEvent.url)
+      const jwxtUrl = parseWebUrl(EHALL_JWXT_URL)
+      if (!sourceUrl || !jwxtUrl || sourceUrl.origin !== jwxtUrl.origin || !sourceUrl.pathname.startsWith('/jwglxt/')) return
       if (msg.error) {
         const expired = /失效|登录/.test(msg.error)
         if (expired) {
@@ -241,43 +244,49 @@ function EhallTimetableBridge() {
 
 function OneCardAutoBridge() {
   const { hydrated, ehallLogged, hbeu, loginHbeu } = useUtility()
-  const [closedFor, setClosedFor] = useState('')
-  const script = useMemo(() => buildOneCardTokenScript(), [])
-  const cardKey = `${hydrated ? 1 : 0}-${ehallLogged ? 1 : 0}-${hbeu ? 1 : 0}`
-  const active = hydrated && ehallLogged && !hbeu && closedFor !== cardKey
+  if (!hydrated || !ehallLogged || hbeu) return null
+  return <OneCardBridgeSession loginHbeu={loginHbeu} />
+}
 
+function OneCardBridgeSession({ loginHbeu }: { loginHbeu: ReturnType<typeof useUtility>['loginHbeu'] }) {
+  const [closed, setClosed] = useState(false)
+  const script = useMemo(() => buildOneCardTokenScript(), [])
+  const lifecycleRef = useRef({ active: false, verifying: false })
   useEffect(() => {
-    if (!active) return undefined
-    const timer = setTimeout(() => {
-      setClosedFor(cardKey)
-    }, 25000)
-    return () => clearTimeout(timer)
-  }, [active, cardKey])
+    if (closed) return
+    const lifecycle = { active: true, verifying: false }
+    lifecycleRef.current = lifecycle
+    const timer = setTimeout(() => { lifecycle.active = false; setClosed(true) }, 25000)
+    return () => { lifecycle.active = false; clearTimeout(timer) }
+  }, [closed])
 
   const onMessage = useCallback(
     (event: WebViewMessageEvent) => {
       const data = event.nativeEvent.data || ''
       if (!data.startsWith('hgt-hbeu-token:') || !isHbeuPortalUrl(event.nativeEvent.url)) return
       const token = data.slice('hgt-hbeu-token:'.length).trim()
-      if (!token) return
+      const lifecycle = lifecycleRef.current
+      if (!token || !lifecycle.active || lifecycle.verifying) return
+      lifecycle.verifying = true
       void (async () => {
         try {
           const session = await sessionFromAccessToken(token)
-          await loginHbeu(session)
+          if (lifecycle.active && lifecycleRef.current === lifecycle) await loginHbeu(session)
         } catch {
-          setClosedFor(cardKey)
+          // Keep waiting for a valid callback until the bounded bridge timer expires.
+        } finally {
+          lifecycle.verifying = false
         }
       })()
     },
-    [cardKey, loginHbeu],
+    [loginHbeu],
   )
-
-  if (!active) return null
+  if (closed) return null
 
   return (
     <View style={HIDDEN_STYLES.wrap} pointerEvents="none">
       <WebView<Record<string, unknown>>
-        key={`onecard-${cardKey}`}
+        key="onecard"
         source={{ uri: ONECARD_SSO_URL }}
         style={HIDDEN_STYLES.web}
         originWhitelist={['*']}

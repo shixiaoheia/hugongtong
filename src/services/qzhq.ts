@@ -121,7 +121,10 @@ async function request<T = unknown>(
     throw new QzhqError('趣智服务返回异常，请稍后重试。')
   }
   if (!res.ok) throw new QzhqError(`趣智服务返回 ${res.status}`)
-  if (!json || typeof json !== 'object' || typeof json.errorCode !== 'number') {
+  if (json && typeof json === 'object' && typeof (json.errorCode as unknown) === 'string' && /^-?\d+$/.test(String(json.errorCode))) {
+    json.errorCode = Number(json.errorCode)
+  }
+  if (!json || typeof json !== 'object' || !Number.isInteger(json.errorCode)) {
     throw new QzhqError('趣智服务返回的结果未确认，请查询状态后再操作。')
   }
   if (json.errorCode === 8) {
@@ -155,7 +158,7 @@ export async function smsLoginQzhq(
     null,
     true,
   )
-  if (res.errorCode !== 0 || !res.data) {
+  if (res.errorCode !== 0 || !res.data || typeof res.data.loginCode !== 'string' || !res.data.loginCode.trim()) {
     throw new QzhqError(res.message || '验证码错误或已过期')
   }
   return {

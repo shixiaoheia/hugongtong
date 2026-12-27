@@ -55,7 +55,12 @@
     "postinstall": "node scripts/patch-webview-dialogs.mjs",
     "icons": "node scripts/build-icons.mjs",
     "sign:android": "node scripts/sign-apk.mjs",
-    "test": "node --test scripts/test-interface-regressions.mjs scripts/test-elec-meters.mjs"
+    "test": "node --test scripts/test-interface-regressions.mjs scripts/test-elec-meters.mjs scripts/test-service-resilience.cjs"
   },
-  "private": true
+  "private": true,
+  "overrides": {
+    "cross-spawn": "7.1.1",
+    "terser": "5.51.3",
+    "node-forge": "1.4.6"
+  }
 }

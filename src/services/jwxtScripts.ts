@@ -3,8 +3,6 @@ export interface JwxtBridgePayload {
   error?: string
   xnm?: string
   xqm?: string
-  username?: string
-  password?: string
   college?: string
 }
 
@@ -13,94 +11,6 @@ function basePathOf(url: string): string {
   const index = path.toLowerCase().indexOf('/jwglxt')
   if (index < 0) return ''
   return path.slice(0, index + '/jwglxt'.length)
-}
-
-export function buildCaptureScript(): string {
-  return `
-(function () {
-  function save() {
-    try {
-      var u = document.getElementById('yhm');
-      var p = document.getElementById('mm');
-      if (u && p && u.value && p.value) {
-        localStorage.setItem(
-          '__zk_login',
-          JSON.stringify({ u: u.value, p: p.value })
-        );
-      }
-    } catch (e) {}
-  }
-  function bind() {
-    var u = document.getElementById('yhm');
-    var p = document.getElementById('mm');
-    if (!u || !p) return;
-    var events = ['input', 'change', 'keyup'];
-    for (var i = 0; i < events.length; i++) {
-      u.addEventListener(events[i], save);
-      p.addEventListener(events[i], save);
-    }
-    if (u.form) u.form.addEventListener('submit', save, true);
-    save();
-  }
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', bind);
-  } else {
-    bind();
-  }
-  setTimeout(bind, 1500);
-})();
-true;
-`
-}
-
-export function buildAutoLoginScript(
-  username: string,
-  password: string,
-): string {
-  return `
-(function () {
-  function post(msg) {
-    window.ReactNativeWebView.postMessage(JSON.stringify(msg));
-  }
-  function save(u, p) {
-    try {
-      localStorage.setItem(
-        '__zk_login',
-        JSON.stringify({ u: u.value, p: p.value })
-      );
-    } catch (e) {}
-  }
-  try {
-    var u = document.getElementById('yhm') ||
-      document.querySelector('input[name="yhm"]');
-    var p = document.getElementById('mm') ||
-      document.querySelector('input[name="mm"]');
-    if (u && p) {
-      u.value = ${JSON.stringify(username)};
-      p.value = ${JSON.stringify(password)};
-      save(u, p);
-      var btn = document.getElementById('dl') ||
-        document.querySelector('button[type="submit"]') ||
-        document.querySelector('.btn.btn-primary') ||
-        document.querySelector('input[type="submit"]');
-      post({ type: 'zk-login' });
-      if (btn) {
-        btn.click();
-      } else if (u.form) {
-        u.form.submit();
-      }
-      return;
-    }
-    if (
-      location.pathname.indexOf('/jwglxt') >= 0 &&
-      location.pathname.indexOf('login_slogin') < 0
-    ) {
-      post({ type: 'zk-page' });
-    }
-  } catch (e) {}
-})();
-true;
-`
 }
 
 export function buildTimetableScript(
@@ -159,6 +69,9 @@ export function buildTimetableScript(
       text.indexOf('login_slogin') >= 0;
   }
   try {
+    if (location.origin !== ${JSON.stringify(origin)} || !location.pathname.startsWith(${JSON.stringify(basePath + '/')})) return;
+    // Remove stale plaintext left by older builds without reading its contents.
+    try { localStorage.removeItem('__zk_login'); } catch (e) {}
     var at = location.pathname.indexOf('/jwglxt');
     var base = at >= 0
       ? location.pathname.substring(0, at + 7)
@@ -203,13 +116,6 @@ export function buildTimetableScript(
           });
           return;
         }
-        var captured = null;
-        try {
-          captured = JSON.parse(localStorage.getItem('__zk_login') || 'null');
-        } catch (e) {}
-        try {
-          localStorage.removeItem('__zk_login');
-        } catch (e) {}
         var className = '';
         try {
           var json = JSON.parse(text);
@@ -227,18 +133,14 @@ export function buildTimetableScript(
             text: text,
             xnm: xnm,
             xqm: xqm,
-            college: extractCollege(userHtml, className),
-            username: captured && captured.u,
-            password: captured && captured.p
+            college: extractCollege(userHtml, className)
           });
         }).catch(function () {
           post({
             type: 'zk-kb',
             text: text,
             xnm: xnm,
-            xqm: xqm,
-            username: captured && captured.u,
-            password: captured && captured.p
+            xqm: xqm
           });
         });
       });
@@ -331,7 +233,7 @@ export function buildOneCardTokenScript(): string {
   }
   function check() {
     try {
-      if (window.location.hostname.indexOf('hghxyx.hbeu.edu.cn') === -1) return;
+      if (window.location.origin !== 'https://hghxyx.hbeu.edu.cn') return;
       var href = window.location.href;
       var path = window.location.pathname || '';
       if (

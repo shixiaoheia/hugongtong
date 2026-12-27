@@ -15,7 +15,6 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import {
   WebView,
   type WebViewMessageEvent,
-  type WebViewNavigation,
 } from 'react-native-webview'
 import { useTheme } from '../state/ThemeProvider'
 import { useUtility } from '../state/UtilityProvider'
@@ -52,7 +51,9 @@ const EHALL_READY_JS = String.raw`(function(){
       var href = window.location.href || '';
       if (/authserver\.hbeu\.edu\.cn|\/authserver\//i.test(href)) return;
       var ready = document.readyState;
-      if (ready === 'loading') return;
+      if (ready === 'loading' || !document.body || !document.body.children.length) return;
+      var password = document.querySelector('input[type=password]');
+      if (password && password.getClientRects().length) return;
       post('hgt-ehall-ready:' + href);
     } catch (e) {}
   }
@@ -143,16 +144,6 @@ export default function HbeuLoginScreen() {
     await AsyncStorage.setItem(LOGIN_SKIPPED_KEY, '1').catch(() => undefined)
     router.replace('/timetable')
   }, [])
-
-  const onNavigationStateChange = useCallback(
-    (nav: WebViewNavigation) => {
-      if (done || handled.current) return
-      if (!nav.loading && isEhallLoggedUrl(nav.url)) {
-        void finishEhallLogin()
-      }
-    },
-    [done, finishEhallLogin],
-  )
 
   const onMessage = useCallback(
     (event: WebViewMessageEvent) => {
@@ -255,7 +246,6 @@ export default function HbeuLoginScreen() {
           setSupportMultipleWindows={false}
           injectedJavaScriptBeforeContentLoaded={EHALL_READY_JS}
           injectedJavaScript={EHALL_READY_JS}
-          onNavigationStateChange={onNavigationStateChange}
           onMessage={onMessage}
           onLoadStart={() => {
             setError(null)

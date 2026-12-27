@@ -1,3 +1,5 @@
+import { checkoutTickets } from '../services/checkoutTicket'
+import type { CheckoutTicket } from '../utils/checkoutTicket'
 import { isHbeuPortalUrl, isEhallLoggedUrl, isWashpayerUrl, parseWebUrl, replacePortalToken } from '../utils/serviceLinks'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { PressableScale } from '../components/PressableScale'
@@ -258,7 +260,9 @@ const EHALL_SYNC_JS = String.raw`(function(){
     try {
       var host = (window.location.hostname || '').toLowerCase();
       if (host !== 'ehall.hbeu.edu.cn' || window.location.origin !== 'https://ehall.hbeu.edu.cn') return;
-      if (document.readyState === 'loading') return;
+      if (document.readyState === 'loading' || !document.body || !document.body.children.length) return;
+      var password = document.querySelector('input[type=password]');
+      if (password && password.getClientRects().length) return;
       var path = window.location.pathname || '';
       if (/^\/(?:login|caslogin|logout|auth)(?:\/|$)/i.test(path)) return;
       var href = window.location.href || '';
@@ -602,10 +606,7 @@ export default function WebViewScreen() {
   const params = useLocalSearchParams<{
     url?: string
     title?: string
-    html?: string
-    baseUrl?: string
-    autoPay?: string
-    paySession?: string
+    checkoutTicket?: string
     geo?: string
     closeOnToken?: string
     afterTokenUrl?: string
@@ -613,16 +614,27 @@ export default function WebViewScreen() {
     afterTokenGeo?: string
     jwxtTarget?: string
   }>()
-  const rawParam = typeof params.url === 'string' ? params.url : ''
+  const { token: chargeToken } = useCharge()
+  const ticketId = typeof params.checkoutTicket === 'string' ? params.checkoutTicket : ''
+  const [checkoutEntry, setCheckoutEntry] = useState<{ id: string; ticket: CheckoutTicket | null } | null>(null)
+  const consumedRef = useRef('')
+  useEffect(() => {
+    if (!ticketId || consumedRef.current === ticketId) return
+    consumedRef.current = ticketId
+    setCheckoutEntry({ id: ticketId, ticket: checkoutTickets.consume(ticketId, chargeToken) })
+  }, [ticketId, chargeToken])
+  const checkout = checkoutEntry?.id === ticketId && checkoutEntry.ticket?.owner === chargeToken
+    ? checkoutEntry.ticket : null
+  const rawParam = ticketId ? checkout?.url || '' : typeof params.url === 'string' ? params.url : ''
   let decodedUrl = rawParam
   try { if (/^https?%3A/i.test(rawParam)) decodedUrl = decodeURIComponent(rawParam) } catch { decodedUrl = '' }
   const url = parseWebUrl(decodedUrl)?.toString() || ''
-  const html = typeof params.html === 'string' ? params.html : ''
-  const baseUrl = typeof params.baseUrl === 'string' ? params.baseUrl : ''
-  const title = typeof params.title === 'string' ? params.title : '网页'
-  const autoPay = params.autoPay === '1'
-  const paySession = params.paySession === '1'
-  const payMode = autoPay || paySession
+  const html = checkout?.html || ''
+  const baseUrl = checkout?.baseUrl || ''
+  const title = checkout?.title || (ticketId ? '支付页面' : typeof params.title === 'string' ? params.title : '网页')
+  const autoPay = checkout?.autoPay === true
+  const paySession = Boolean(checkout && !autoPay)
+  const payMode = Boolean(checkout)
   const closeOnToken = params.closeOnToken === '1'
   const afterTokenUrl = typeof params.afterTokenUrl === 'string' ? params.afterTokenUrl : ''
   const afterTokenTitle = typeof params.afterTokenTitle === 'string' ? params.afterTokenTitle : ''
@@ -634,7 +646,6 @@ export default function WebViewScreen() {
     title.includes('请假') ||
     /xgxt\.hbeu\.edu\.cn/i.test(url)
   const insets = useSafeAreaInsets()
-  const { token: chargeToken } = useCharge()
   const { loginHbeu, loginEhall, ehallLogged } = useUtility()
   const ehallMarkedRef = useRef(ehallLogged)
   const webRef = useRef<WebView<Record<string, unknown>>>(null)
@@ -670,8 +681,8 @@ export default function WebViewScreen() {
   }, [html, payMode, chargeToken, baseUrl])
 
   const payCookieScript = useMemo(
-    () => buildPayCookieScript(chargeToken || ''),
-    [chargeToken],
+    () => buildPayCookieScript(payMode ? chargeToken || '' : ''),
+    [chargeToken, payMode],
   )
 
   const pageJs = useMemo(() => {

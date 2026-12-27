@@ -208,14 +208,14 @@ export const HBEU_APPS_FALLBACK: HbeuAppItem[] = [
 ]
 
 export function toHbeuServiceApps(items: HbeuAppItem[]): ServiceApp[] {
-  const sorted = [...items].sort((a, b) => Number(a.appOrder ?? 999) - Number(b.appOrder ?? 999))
+  const sorted = items.filter((item) => item && typeof item === 'object' && !Array.isArray(item)).sort((a, b) => Number(a.appOrder ?? 999) - Number(b.appOrder ?? 999))
   const result: ServiceApp[] = []
   const seen = new Set<string>()
   for (const item of sorted) {
-    if (String(item.flagIsShow ?? '').trim() === '0') continue
+    if (String(item.flagIsShow ?? '').trim() === '0' || (item.flagIsShow as unknown) === false) continue
     const rawUrl = pickHbeuWebsite(item)
     if (!rawUrl) continue
-    const code = item.appCode || item.appName
+    const code = typeof item.appCode === 'string' && item.appCode.trim() ? item.appCode.trim() : typeof item.appName === 'string' ? item.appName.trim() : ''
     if (!code || seen.has(code)) continue
     if (/^(electricity|water)/i.test(code) || /电费缴纳|水费/.test(item.appName || '')) continue
     const metaKey = code.startsWith('electricity') ? 'electricity' : code
@@ -223,8 +223,8 @@ export function toHbeuServiceApps(items: HbeuAppItem[]): ServiceApp[] {
     seen.add(code)
     result.push({
       id: `hbeu:${code}`,
-      name: item.appName || meta.desc,
-      desc: item.appDesc?.trim() || meta.desc,
+      name: typeof item.appName === 'string' && item.appName.trim() ? item.appName : meta.desc,
+      desc: typeof item.appDesc === 'string' ? item.appDesc.trim() || meta.desc : meta.desc,
       url: rawUrl,
       icon: meta.icon,
       color: meta.color,
