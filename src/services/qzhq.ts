@@ -1,4 +1,5 @@
 import * as Crypto from 'expo-crypto'
+import { requestText } from '../utils/http'
 
 export const QZHQ_BASE = 'https://qzhqapi.china-qzxy.cn/combination'
 export const QZHQ_APP_ID = '10006'
@@ -112,8 +113,7 @@ async function request<T = unknown>(
     init.body = query.toString()
   }
 
-  const res = await fetch(url, init)
-  const text = await res.text()
+  const { res, text } = await requestText(url, init)
   let json: QzhqEnvelope<T>
   try {
     json = JSON.parse(text) as QzhqEnvelope<T>
@@ -121,6 +121,9 @@ async function request<T = unknown>(
     throw new QzhqError('趣智服务返回异常，请稍后重试。')
   }
   if (!res.ok) throw new QzhqError(`趣智服务返回 ${res.status}`)
+  if (!json || typeof json !== 'object' || typeof json.errorCode !== 'number') {
+    throw new QzhqError('趣智服务返回的结果未确认，请查询状态后再操作。')
+  }
   if (json.errorCode === 8) {
     throw new QzhqError('趣智登录已过期，请重新登录。', 8)
   }

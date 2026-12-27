@@ -4,10 +4,12 @@ import * as IntentLauncher from 'expo-intent-launcher'
 import { sha256 } from 'js-sha256'
 import { toByteArray } from 'base64-js'
 import { NativeModules, Platform } from 'react-native'
-import { GITHUB_MIRROR_PREFIXES, UPDATE_BASE_URL } from '../config'
+import { GITHUB_MIRROR_PREFIXES, PROJECT_REPO, UPDATE_BASE_URL } from '../config'
 import { clearCachedUpdateApks } from './cache'
+import { requestText } from '../utils/http'
+import { isGithubReleaseAsset, isHttpsDownloadUrl, isSameRelease, isValidReleaseIdentity, normalizeUpdateSha256 } from '../utils/updateIntegrity'
 
-export const GITHUB_REPO = 'Hiroshi2233/hugongtong'
+export const GITHUB_REPO = PROJECT_REPO
 
 const GITHUB_LATEST_RELEASE_API = `https://api.github.com/repos/${GITHUB_REPO}/releases/latest`
 const GITHUB_RELEASES_API = `https://api.github.com/repos/${GITHUB_REPO}/releases?per_page=50`
@@ -56,23 +58,29 @@ export function currentAppVersion(): { name: string; code: number } {
 
 async function fetchQoderLatest(): Promise<UpdateManifest | null> {
   if (!UPDATE_BASE_URL) return null
+  if (!isHttpsDownloadUrl(UPDATE_BASE_URL)) throw new Error('静态更新地址必须是有效的 HTTPS 地址')
   const params = new URLSearchParams({
     platform: Platform.OS,
     versionCode: String(currentAppVersion().code),
     package: Application.applicationId ?? '',
     t: String(Date.now()),
   })
-  const res = await fetch(`${UPDATE_BASE_URL.replace(/\/$/, '')}/version.json?${params.toString()}`, {
+  const { res, text } = await requestText(`${UPDATE_BASE_URL.replace(/\/$/, '')}/version.json?${params.toString()}`, {
     headers: { Accept: 'application/json', 'Cache-Control': 'no-cache' },
   })
   if (!res.ok) throw new Error(`更新服务返回 ${res.status}`)
-  const data = (await res.json()) as UpdateManifest & {
+  const data = JSON.parse(text) as UpdateManifest & {
     latest?: UpdateManifest | null
   }
-  const direct = data as UpdateManifest
-  if (data.latest) return data.latest
-  if (typeof direct.versionCode === 'number' && typeof direct.apkUrl === 'string') return direct
-  return null
+  if (!data || typeof data !== 'object') throw new Error('静态更新清单格式无效')
+  if ('latest' in data && data.latest === null) return null
+  const candidate = data.latest ?? data
+  if (!isValidReleaseIdentity(candidate) || typeof candidate.apkUrl !== 'string') {
+    throw new Error('静态更新清单缺少有效版本码或 SHA-256')
+  }
+  const resolved = new URL(candidate.apkUrl, `${UPDATE_BASE_URL.replace(/\/$/, '')}/`).toString()
+  if (!isHttpsDownloadUrl(resolved)) throw new Error('静态安装包地址不安全')
+  return { ...candidate, apkUrl: resolved, sha256: normalizeUpdateSha256(candidate.sha256) }
 }
 
 function compareVersionNames(candidate: string, current: string): number {
@@ -106,7 +114,11 @@ function parseGithubRelease(release: GithubRelease): UpdateManifest | null {
     .replace(/^v/i, '')
     .trim()
   if (!versionName) return null
-  const asset = (release.assets ?? []).find((item) => /\.apk$/i.test(item.name ?? ''))
+  const tag = String(release.tag_name ?? '')
+  const asset = (release.assets ?? []).find((item) =>
+    /\.apk$/i.test(item.name ?? '') &&
+    isGithubReleaseAsset(item.browser_download_url ?? '', GITHUB_REPO, tag, item.name ?? ''),
+  )
   if (!asset?.browser_download_url) return null
   const rawBody = String(release.body ?? '')
   const notesMatch = rawBody.match(/##\s*更新内容\s*([\s\S]*?)(?:\n##\s|$)/i)
@@ -115,16 +127,17 @@ function parseGithubRelease(release: GithubRelease): UpdateManifest | null {
   const parsedCode = codeMatch ? Number.parseInt(codeMatch[1], 10) : 0
   const shaMatch = rawBody.match(/SHA-?256[^0-9a-f]{0,8}([0-9a-f]{64})/i)
   const publishedAt = release.published_at ? Date.parse(release.published_at) : NaN
-  return {
+  const manifest: UpdateManifest = {
     versionCode: Number.isFinite(parsedCode) ? parsedCode : 0,
     versionName,
     apkUrl: asset.browser_download_url,
-    sha256: String(asset.digest ?? '').replace(/^sha256:/i, '') || (shaMatch ? shaMatch[1] : ''),
+    sha256: normalizeUpdateSha256(asset.digest) || normalizeUpdateSha256(shaMatch?.[1]),
     size: asset.size ?? 0,
     notes,
     force: /强制更新/.test(rawBody),
     publishedAt: Number.isFinite(publishedAt) ? publishedAt : Date.now(),
   }
+  return isValidReleaseIdentity(manifest) ? manifest : null
 }
 
 function githubHeaders(): Record<string, string> {
@@ -136,9 +149,12 @@ function githubHeaders(): Record<string, string> {
 }
 
 async function fetchGithubLatest(): Promise<UpdateManifest | null> {
-  const res = await fetch(GITHUB_LATEST_RELEASE_API, { headers: githubHeaders() })
+  const { res, text } = await requestText(GITHUB_LATEST_RELEASE_API, { headers: githubHeaders() })
+  // 新 Fork 没有自己的 Release 并不是网络故障。
+  if (res.status === 404) return null
   if (!res.ok) throw new Error(`GitHub 更新服务返回 ${res.status}`)
-  const release = (await res.json()) as GithubRelease
+  const release = JSON.parse(text) as GithubRelease
+  if (release.draft || release.prerelease) throw new Error('正式更新服务返回了非正式版本')
   const manifest = parseGithubRelease(release)
   if (!manifest) throw new Error('GitHub 发布信息不完整')
   return manifest
@@ -146,9 +162,10 @@ async function fetchGithubLatest(): Promise<UpdateManifest | null> {
 
 /** 测试版更新：只在 GitHub 仓库查找最新的预发布（tag 含 -test），忽略正式版与 Qoder。 */
 async function fetchGithubTestLatest(): Promise<UpdateManifest | null> {
-  const res = await fetch(GITHUB_RELEASES_API, { headers: githubHeaders() })
+  const { res, text } = await requestText(GITHUB_RELEASES_API, { headers: githubHeaders() })
   if (!res.ok) throw new Error(`GitHub 测试更新服务返回 ${res.status}`)
-  const releases = (await res.json()) as GithubRelease[]
+  const releases = JSON.parse(text) as GithubRelease[]
+  if (!Array.isArray(releases)) throw new Error('GitHub 测试发行列表格式异常')
   let best: UpdateManifest | null = null
   for (const release of releases) {
     if (release.draft || !release.prerelease) continue
@@ -181,8 +198,7 @@ function compareManifests(a: UpdateManifest, b: UpdateManifest): number {
 }
 
 function sameRelease(a: UpdateManifest, b: UpdateManifest): boolean {
-  if (a.versionCode > 0 && b.versionCode > 0) return a.versionCode === b.versionCode
-  return compareVersionNames(a.versionName, b.versionName) === 0
+  return isSameRelease(a, b)
 }
 
 /**
@@ -227,6 +243,15 @@ export async function checkForUpdate(): Promise<UpdateCheckResult> {
     }
   })
   if (sources.length === 0) {
+    if (settled[0].status === 'fulfilled' && (!UPDATE_BASE_URL || settled[1].status === 'fulfilled')) {
+      return {
+        currentVersionName: current.name,
+        currentVersionCode: current.code,
+        latest: null,
+        available: false,
+        source: 'github',
+      }
+    }
     throw firstError instanceof Error ? firstError : new Error('检查更新失败')
   }
   sources.sort((a, b) => compareManifests(a.manifest, b.manifest))
@@ -269,6 +294,7 @@ function resolveUrl(url: string): string {
 
 function expandUrlCandidates(url: string): string[] {
   const resolved = resolveUrl(url)
+  if (!isHttpsDownloadUrl(resolved)) return []
   if (/^https:\/\/github\.com\//i.test(resolved)) {
     return [...GITHUB_MIRROR_PREFIXES.map((prefix) => `${prefix}${resolved}`), resolved]
   }
@@ -393,9 +419,11 @@ async function downloadWithNativeMulti(
           onProgress?.(Math.min(99, Math.max(1, Math.round((downloaded / total) * 100))))
         }
         if (status === 8) {
-          onProgress?.(100)
           if (!st.path) throw new Error('下载文件不存在')
-          return `file://${st.path}`
+          const uri = `file://${st.path}`
+          await verifyDownloadedApk(uri, manifest)
+          onProgress?.(100)
+          return uri
         }
         if (status === 16) throw new Error(String(st.error || '更新下载失败'))
         if (status === 0 || status === 4) throw new Error('下载任务已取消')
@@ -427,7 +455,7 @@ async function downloadWithFileSystem(
 ): Promise<string> {
   const directory = `${FileSystem.cacheDirectory}updates/`
   await FileSystem.makeDirectoryAsync(directory, { intermediates: true })
-  clearCachedUpdateApks()
+  await clearCachedUpdateApks()
   const target = `${directory}hugongtong-${manifest.versionCode}.apk`
 
   let lastError: unknown = null
@@ -450,11 +478,9 @@ async function downloadWithFileSystem(
       )
       result = await download.downloadAsync()
       if (!result) throw new Error('更新下载失败')
+      if (result.status < 200 || result.status >= 300) throw new Error(`安装包下载失败（${result.status}）`)
+      await verifyDownloadedApk(result.uri, manifest)
       onProgress?.(100)
-      if (manifest.sha256) {
-        const valid = await verifySha256(result.uri, manifest.sha256)
-        if (!valid) throw new Error('安装包校验失败，请重新下载')
-      }
       return result.uri
     } catch (err) {
       lastError = err
@@ -481,17 +507,7 @@ async function fetchAlternateManifests(manifest: UpdateManifest): Promise<Update
   for (const item of settled) {
     if (item.status !== 'fulfilled' || !item.value) continue
     const candidate = item.value
-    const code = candidate.versionCode
-    const newerOrSame =
-      code > 0 && manifest.versionCode > 0
-        ? code >= manifest.versionCode
-        : compareVersionNames(candidate.versionName, manifest.versionName) >= 0
-    if (newerOrSame) {
-      result.push({
-        ...candidate,
-        versionCode: code > 0 ? code : manifest.versionCode,
-      })
-    }
+    if (sameRelease(candidate, manifest)) result.push(candidate)
   }
   return result
 }
@@ -503,6 +519,7 @@ export async function downloadUpdate(
   if (Platform.OS !== 'android') {
     throw new Error('应用内安装更新仅支持 Android')
   }
+  if (!isValidReleaseIdentity(manifest)) throw new Error('更新清单缺少有效 SHA-256 或版本信息，已停止下载')
   const dm = nativeDownloader()
   const seen = new Set<string>()
   const primaryCandidates = (await orderCandidatesBySpeed(buildDownloadCandidates(manifest))).filter(
@@ -521,7 +538,7 @@ export async function downloadUpdate(
 
   let lastError: unknown = primaryError
 
-  // 正式版：当前版本所有线路失败或过慢时，临时尝试另一通道同版本/更新版本的安装包。
+  // 正式版：仅尝试用户已选择版本的同一哈希文件，禁止静默切换到其他安装包。
   if (!IS_TEST_BUILD) {
     try {
       const alternates = await fetchAlternateManifests(manifest)
@@ -568,6 +585,16 @@ async function verifySha256(fileUri: string, expected: string): Promise<boolean>
     position += length
   }
   return hash.hex().toLowerCase() === expected.toLowerCase()
+}
+
+async function verifyDownloadedApk(fileUri: string, manifest: UpdateManifest): Promise<void> {
+  const expected = normalizeUpdateSha256(manifest.sha256)
+  if (!expected) throw new Error('更新清单缺少合法 SHA-256')
+  const info = await FileSystem.getInfoAsync(fileUri)
+  if (!info.exists || (manifest.size > 0 && info.size !== manifest.size) ||
+      !(await verifySha256(fileUri, expected))) {
+    throw new Error('安装包大小或 SHA-256 校验失败，请重新下载')
+  }
 }
 
 export async function installUpdate(fileUri: string): Promise<void> {

@@ -2,10 +2,10 @@ import AsyncStorage from '@react-native-async-storage/async-storage'
 import * as SecureStore from 'expo-secure-store'
 import { fromByteArray, toByteArray } from 'base64-js'
 import { sha256 } from 'js-sha256'
-import { GITHUB_MIRROR_PREFIXES } from '../config'
+import { GITHUB_MIRROR_PREFIXES, PROJECT_REPO } from '../config'
 import { normalizeHexColor } from '../utils/richText'
 
-export const ANNOUNCEMENT_REPO = 'Hiroshi2233/hugongtong'
+export const ANNOUNCEMENT_REPO = PROJECT_REPO
 export const ANNOUNCEMENT_BRANCH = 'main'
 export const ANNOUNCEMENT_PATH = 'announcements/current.json'
 

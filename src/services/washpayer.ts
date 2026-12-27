@@ -1,3 +1,5 @@
+import { requestText } from '../utils/http'
+
 export const WASHPAYER_BASE = 'https://www.washpayer.com'
 
 export class WashpayerError extends Error {
@@ -292,7 +294,7 @@ async function wpEnvelope<T>(
     const queryString = qs.toString()
     if (queryString) url += `${url.includes('?') ? '&' : '?'}${queryString}`
   }
-  const res = await fetch(url, {
+  const { res, text } = await requestText(url, {
     method,
     headers: wpHeaders(token, options.body !== undefined),
     body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
@@ -300,7 +302,6 @@ async function wpEnvelope<T>(
   if (res.status === 401) {
     throw new WashpayerError('充电登录已过期，请重新导入登录令牌。', 401)
   }
-  const text = await res.text()
   let json: { payload?: T; result?: number; description?: string }
   try {
     json = JSON.parse(text) as { payload?: T; result?: number; description?: string }
@@ -308,7 +309,10 @@ async function wpEnvelope<T>(
     throw new WashpayerError('充电服务返回异常，请稍后重试。', res.status)
   }
   if (!res.ok) {
-    throw new WashpayerError(json.description || `充电服务返回 ${res.status}`, res.status)
+    throw new WashpayerError(json?.description || `充电服务返回 ${res.status}`, res.status)
+  }
+  if (!json || typeof json !== 'object' || !Number.isInteger(json.result)) {
+    throw new WashpayerError('充电服务响应缺少有效结果码，请先查询服务状态。', res.status)
   }
   return json
 }

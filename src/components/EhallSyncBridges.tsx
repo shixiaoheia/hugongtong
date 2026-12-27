@@ -1,3 +1,4 @@
+import { isHbeuPortalUrl } from '../utils/serviceLinks'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { AppState, StyleSheet, View } from 'react-native'
 import { WebView, type WebViewMessageEvent, type WebViewNavigation } from 'react-native-webview'
@@ -256,7 +257,7 @@ function OneCardAutoBridge() {
   const onMessage = useCallback(
     (event: WebViewMessageEvent) => {
       const data = event.nativeEvent.data || ''
-      if (!data.startsWith('hgt-hbeu-token:')) return
+      if (!data.startsWith('hgt-hbeu-token:') || !isHbeuPortalUrl(event.nativeEvent.url)) return
       const token = data.slice('hgt-hbeu-token:'.length).trim()
       if (!token) return
       void (async () => {

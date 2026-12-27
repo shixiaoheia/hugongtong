@@ -46,6 +46,7 @@ import {
 import { normalizeHexColor, parseRichText, readableTextColor } from '../utils/richText'
 import {
   ANNOUNCEMENT_ACTION_TYPES,
+  ANNOUNCEMENT_REPO,
   ANNOUNCEMENT_ROUTE_OPTIONS,
   emptyAnnouncement,
   fetchRemoteAnnouncementForAdmin,
@@ -681,7 +682,7 @@ export default function AnnouncementAdminScreen() {
         >
           <Text style={[styles.cardTitle, { color: colors.text }]}>GitHub 发布通道</Text>
           <Text style={[styles.cardSub, { color: colors.muted }]}>
-            公告保存在 GitHub 仓库 Hiroshi2233/hugongtong 的 announcements/current.json，
+            公告保存在 GitHub 仓库 {ANNOUNCEMENT_REPO} 的 announcements/current.json，
             用户端自动读取。令牌只保存在本机安全存储，不会写入安装包或公开仓库。
           </Text>
 
@@ -733,7 +734,7 @@ export default function AnnouncementAdminScreen() {
               />
               <Text style={[styles.tokenHint, { color: colors.muted }]}>
                 在 GitHub → Settings → Developer settings → Personal access tokens →
-                Fine-grained tokens 创建，仓库选择 Hiroshi2233/hugongtong，
+                Fine-grained tokens 创建，仓库选择 {ANNOUNCEMENT_REPO}，
                 权限 Repository permissions → Contents 设为 Read and write。
               </Text>
               <View style={styles.tokenActions}>

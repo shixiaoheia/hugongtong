@@ -1,3 +1,4 @@
+import 'react-native-url-polyfill/auto'
 import { useCallback, useEffect, useRef, useState, type ComponentRef } from 'react'
 import AsyncStorage from '@react-native-async-storage/async-storage'
 import { Stack } from 'expo-router'

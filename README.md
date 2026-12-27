@@ -73,7 +73,7 @@ EXPO_PUBLIC_QWEATHER_API_HOST=天气接口 Host  # 可选
 
 - 正式版：GitHub Releases 的 `latest`（tag 形如 `v1.1.1`，正文里写 `versionCode: NN` 与 `SHA-256: …`，附件为 `.apk`），并会参考 `src/config.ts` 的 `UPDATE_BASE_URL` 静态清单。
 - 测试版（版本名带 `-test`）：只查 GitHub 预发布（tag 带 `-test`）。
-- Fork 或二次分发时请把 `src/config.ts` 的 `UPDATE_BASE_URL` 换成自己的地址，或留空关闭。
+- 本 Fork 的更新与公告使用 `shixiaoheia/hugongtong`；原作者及许可保持不变。可通过 `EXPO_PUBLIC_UPDATE_URL` 配置自己的 HTTPS 静态清单，留空则仅查询本仓库 Releases。更新包须具有有效版本号和 SHA-256，镜像源仅可提供相同版本的同一文件。尚未发布 Release 时不会自动安装上游安装包。
 
 ## 目录结构
 
@@ -108,3 +108,4 @@ scripts/         # 图标、签名、WebView 弹窗补丁等脚本
 ## 许可协议
 
 本项目采用 [MIT License](./LICENSE) 开源，版权归 Hiroshi2233 所有。第三方依赖、接口服务及校园品牌名称归各自权利人所有；内嵌字体（思源宋体 / Noto Serif CJK SC）依 SIL Open Font License 1.1 授权。
+一卡通登录通过学校官方统一认证 WebView 获取当前账号令牌；如已过期，请重新同步官方登录态。客户端不再内置 OAuth Basic 客户端凭据。学校服务、校园网及付费业务需要在有权使用的账号和环境中做真机验收。

@@ -1,4 +1,4 @@
-import AsyncStorage from '@react-native-async-storage/async-storage'
+import { secretStorage } from './secretStorage'
 import * as SecureStore from 'expo-secure-store'
 import { cookieFetch, type CookieJar } from './cookieFetch'
 
@@ -514,8 +514,8 @@ async function sheRequest(
         path: err.step ?? path,
         http: httpStatus,
         code: err.code ? Number(err.code) : null,
-        message: err.message,
-        body: rawText.slice(0, 240),
+        message: '服务请求失败（详细响应仅在当前操作中显示）',
+        body: `响应正文已隐藏（${rawText.length} 字符）`,
       }
       throw err
     }
@@ -535,12 +535,12 @@ const PENDING_COOKIE_TTL_MS = 10 * 60 * 1000
 async function persistPendingCookies(phone: string, cookies: CookieJar): Promise<void> {
   try {
     if (Object.keys(cookies).length) {
-      await AsyncStorage.setItem(
+      await secretStorage.setItem(
         PENDING_COOKIE_KEY,
         JSON.stringify({ phone, cookies, at: Date.now() }),
       )
     } else {
-      await AsyncStorage.removeItem(PENDING_COOKIE_KEY)
+      await secretStorage.removeItem(PENDING_COOKIE_KEY)
     }
   } catch {
     /* 忽略本地缓存失败，内存里的 pendingAuthCookies 仍然可用 */
@@ -549,7 +549,7 @@ async function persistPendingCookies(phone: string, cookies: CookieJar): Promise
 
 async function restorePendingCookies(phone: string): Promise<CookieJar> {
   try {
-    const raw = await AsyncStorage.getItem(PENDING_COOKIE_KEY)
+    const raw = await secretStorage.getItem(PENDING_COOKIE_KEY)
     if (!raw) return {}
     const parsed = JSON.parse(raw) as { phone?: string; cookies?: CookieJar; at?: number }
     if (!parsed || parsed.phone !== phone) return {}
@@ -850,7 +850,7 @@ export async function loginShehuitong(phone: string, code: string): Promise<Sheh
     // 后续补全网点/钱包的接口若报「未登录」，不能把已经成功的登录判成失败，
     // 否则用户会卡在「未知登录」重试。保留会话，让页面上的「刷新」再试即可。
     if (err instanceof ShehuitongError) {
-      holder.bindingError = err.message
+      holder.bindingError = '绑定请求失败（详细响应已隐藏）'
       holder.bindingStep = err.step
     }
   }

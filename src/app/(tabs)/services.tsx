@@ -45,6 +45,7 @@ import {
 import { fetchHbeuApps, ONECARD_SSO_URL } from '../../services/hbeu'
 import { EHALL_JW_SSO_URL } from '../../services/jwxt'
 import { LIBRARY_APPS, readLibraryLogin } from '../../services/library'
+import { isHbeuPortalUrl } from '../../utils/serviceLinks'
 import { useTheme } from '../../state/ThemeProvider'
 import { useUtility } from '../../state/UtilityProvider'
 import type { ThemeColors } from '../../theme'
@@ -101,6 +102,8 @@ function ServicesScreen() {
     toHbeuServiceApps(HBEU_APPS_FALLBACK),
   )
   const [appsLoading, setAppsLoading] = useState(true)
+  const [appsFallback, setAppsFallback] = useState(false)
+  const [appsRetry, setAppsRetry] = useState(0)
   const [showHbeu, setShowHbeu] = useState(false)
   const [showDesktop, setShowDesktop] = useState(false)
   const [libraryLogged, setLibraryLogged] = useState(false)
@@ -147,13 +150,19 @@ function ServicesScreen() {
     let cancelled = false
     const timer = setTimeout(async () => {
       setAppsLoading(true)
+      setAppsFallback(false)
+      setServiceApps(toHbeuServiceApps(HBEU_APPS_FALLBACK))
       try {
         const items = await fetchHbeuApps(hbeu)
         if (cancelled) return
         const mapped = toHbeuServiceApps(items)
         setServiceApps(mapped.length ? mapped : toHbeuServiceApps(HBEU_APPS_FALLBACK))
+        setAppsFallback(mapped.length === 0)
       } catch {
-        if (!cancelled) setServiceApps(toHbeuServiceApps(HBEU_APPS_FALLBACK))
+        if (!cancelled) {
+          setServiceApps(toHbeuServiceApps(HBEU_APPS_FALLBACK))
+          setAppsFallback(true)
+        }
       } finally {
         if (!cancelled) setAppsLoading(false)
       }
@@ -162,7 +171,7 @@ function ServicesScreen() {
       cancelled = true
       clearTimeout(timer)
     }
-  }, [hbeu])
+  }, [hbeu, appsRetry])
 
   const launch = (app: ServiceApp) => {
     if (app.category === '图书馆') {
@@ -207,9 +216,15 @@ function ServicesScreen() {
       return
     }
     if (app.source === 'hbeu') {
-      const url = buildHbeuAppUrl(app, hbeu?.access_token)
+      const url = buildHbeuAppUrl(app, app.requiresLogin === false ? null : hbeu?.access_token)
       if (!url) {
         appAlert('暂不可用', '该服务暂未配置手机端入口，请稍后重试。')
+        return
+      }
+      // 外部服务由其官方页面处理登录，不附带一卡通凭据。
+      // 不需要登录的服务直接打开，不强制跳转一卡通 SSO。
+      if (!isHbeuPortalUrl(url) || app.requiresLogin === false) {
+        openWeb(url, app.name, { geo: app.needsLocation })
         return
       }
       if (!hbeu?.access_token) {
@@ -235,6 +250,12 @@ function ServicesScreen() {
   const filteredEhall = useMemo(
     () => EHALL_SERVICE_APPS.filter((app) => matchesQuery(app, query)),
     [query],
+  )
+  const searchEhall = useMemo(
+    () => [...EHALL_SERVICE_APPS, ...EXTRA_SERVICE_APPS, ...serviceApps, ...DESKTOP_SERVICE_APPS]
+      .filter((app, index, all) => all.findIndex((candidate) => candidate.id === app.id) === index)
+      .filter((app) => matchesQuery(app, query)),
+    [query, serviceApps],
   )
   const filteredLibrary = useMemo(
     () => LIBRARY_APPS.filter((app) => matchesQuery(app, query)),
@@ -296,8 +317,9 @@ function ServicesScreen() {
     () => filteredEhall.filter((app) => app.category === '办事'),
     [filteredEhall],
   )
-  const totalServices =
-    EHALL_SERVICE_APPS.length + LIBRARY_APPS.length + EXTRA_SERVICE_APPS.length
+  const totalServices = new Set([
+    ...EHALL_SERVICE_APPS, ...LIBRARY_APPS, ...EXTRA_SERVICE_APPS, ...serviceApps, ...DESKTOP_SERVICE_APPS,
+  ].map((app) => app.id)).size
 
   const renderDirectoryRows = (apps: ServiceApp[]) => {
     if (!apps.length) {
@@ -419,10 +441,10 @@ function ServicesScreen() {
                 })}
               </View>
 
-              {query ? (
+              {query.trim() ? (
                 <>
-                  <PaperSectionHeader title="搜索结果" note={`${filteredEhall.length} 项`} />
-                  <PaperLedger>{renderDirectoryRows(filteredEhall)}</PaperLedger>
+                  <PaperSectionHeader title="搜索结果" note={`${searchEhall.length} 项`} />
+                  <PaperLedger>{renderDirectoryRows(searchEhall)}</PaperLedger>
                 </>
               ) : (
                 <>
@@ -435,6 +457,7 @@ function ServicesScreen() {
                 </>
               )}
 
+              {!query.trim() ? <>
               <PaperSectionHeader title="更多校内服务" note={`${EXTRA_SERVICE_APPS.length} 项`} />
               <PaperLedger>{renderDirectoryRows(EXTRA_SERVICE_APPS)}</PaperLedger>
 
@@ -451,7 +474,7 @@ function ServicesScreen() {
                   <View style={styles.dirMain}>
                     <Text style={[styles.dirTitle, { color: colors.text }]}>卡包 · 账单 · 日程</Text>
                     <Text style={[styles.dirSub, { color: colors.muted }]}>
-                      动态读取学校一卡通服务
+                      {appsLoading ? '正在读取学校一卡通服务' : appsFallback ? '目录暂不可用 · 当前为备用入口' : '已读取学校一卡通服务'}
                     </Text>
                   </View>
                   {appsLoading ? (
@@ -468,6 +491,11 @@ function ServicesScreen() {
                     exiting={FadeOut.duration(120)}
                     style={{ backgroundColor: colors.surfaceAlt }}
                   >
+                    {appsFallback ? (
+                      <PressableScale onPress={() => setAppsRetry((value) => value + 1)} style={styles.emptyBox}>
+                        <Text style={[styles.emptyText, { color: colors.indigo }]}>重新读取服务目录</Text>
+                      </PressableScale>
+                    ) : null}
                     {serviceApps.length ? (
                       renderDirectoryRows(serviceApps)
                     ) : (
@@ -511,6 +539,7 @@ function ServicesScreen() {
                   </Animated.View>
                 ) : null}
               </PaperLedger>
+              </> : null}
             </>
           ) : (
             <>
