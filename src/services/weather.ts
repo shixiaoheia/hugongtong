@@ -7,6 +7,7 @@ import type {
   WeatherKind,
   WeatherLocation,
 } from '../types'
+import { requestText } from '../utils/http'
 
 export const WEATHER_TEXT: Record<WeatherKind, string> = {
   sunny: '晴',
@@ -203,11 +204,11 @@ export async function fetchWeather(
     timezone: 'auto',
     forecast_days: '16',
   })
-  const res = await fetch(`https://api.open-meteo.com/v1/forecast?${params}`, {
+  const { res, text } = await requestText(`https://api.open-meteo.com/v1/forecast?${params}`, {
     signal,
   })
   if (!res.ok) throw new Error(`天气服务返回 ${res.status}`)
-  const raw = (await res.json()) as OpenMeteoResponse
+  const raw = JSON.parse(text) as OpenMeteoResponse
   if (!raw.daily || !raw.hourly || !raw.current) {
     throw new Error('天气服务数据不完整')
   }

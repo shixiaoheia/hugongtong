@@ -1,8 +1,7 @@
 import { toByteArray } from 'base64-js'
+import { requestText } from '../utils/http'
 
 export const HBEU_BASE = 'https://hghxyx.hbeu.edu.cn'
-const OAUTH_BASIC =
-  'Basic bW9iaWxlX3NlcnZpY2VfcGxhdGZvcm06bW9iaWxlX3NlcnZpY2VfcGxhdGZvcm1fc2VjcmV0'
 const UA =
   'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/126.0 Mobile Safari/537.36'
 
@@ -35,54 +34,6 @@ export function casLoginUrl(): string {
   return EHALL_HOME_URL
 }
 
-interface OauthResponse {
-  access_token: string
-  refresh_token: string
-  expires_in?: number
-  sno?: string
-  name?: string
-  id?: number
-  mobile?: string
-  error?: string
-  error_description?: string
-}
-
-async function tokenRequest(form: Record<string, string>): Promise<HbeuSession> {
-  const res = await fetch(`${HBEU_BASE}/berserker-auth/oauth/token`, {
-    method: 'POST',
-    headers: {
-      Authorization: OAUTH_BASIC,
-      'Content-Type': 'application/x-www-form-urlencoded',
-      Accept: 'application/json',
-      'User-Agent': UA,
-    },
-    body: new URLSearchParams(form).toString(),
-  })
-  const text = await res.text()
-  let json: OauthResponse
-  try {
-    json = JSON.parse(text) as OauthResponse
-  } catch {
-    throw new HbeuError('统一认证返回异常，请稍后重试。', res.status)
-  }
-  if (!res.ok || !json.access_token) {
-    throw new HbeuError(
-      json.error_description || json.error || '无法换取一卡通校园服务登录令牌。',
-      res.status,
-    )
-  }
-  return {
-    access_token: json.access_token,
-    refresh_token: json.refresh_token || '',
-    sno: json.sno || '',
-    name: json.name || '',
-    id: Number(json.id ?? 0),
-    mobile: json.mobile || '',
-    savedAt: Date.now(),
-    expiresAt: Date.now() + Number(json.expires_in ?? 3600) * 1000,
-  }
-}
-
 function asText(value: unknown): string {
   return typeof value === 'string' || typeof value === 'number' ? String(value).trim() : ''
 }
@@ -107,7 +58,8 @@ function decodeJwtPayload(token: string): Record<string, unknown> {
   try {
     const part = token.split('.')[1]
     if (!part) return {}
-    const normalized = part.replace(/-/g, '+').replace(/_/g, '/')
+    const raw = part.replace(/-/g, '+').replace(/_/g, '/')
+    const normalized = raw.padEnd(Math.ceil(raw.length / 4) * 4, '=')
     const bytes = toByteArray(normalized)
     const hex = Array.from(bytes, (b) => `%${b.toString(16).padStart(2, '0')}`).join('')
     const text = decodeURIComponent(hex)
@@ -131,6 +83,9 @@ export async function sessionFromAccessToken(rawToken: string): Promise<HbeuSess
   if (!token) throw new HbeuError('登录成功，但没有拿到访问令牌，请重试。', 401)
 
   const payload = decodeJwtPayload(token)
+  if (typeof payload.exp === 'number' && payload.exp * 1000 <= Date.now()) {
+    throw new HbeuError('登录凭证已过期，请重新登录。', 401)
+  }
   const session: HbeuSession = {
     access_token: token,
     refresh_token: '',
@@ -153,9 +108,12 @@ export async function sessionFromAccessToken(rawToken: string): Promise<HbeuSess
       }),
       withTimeout(fetchHbeuCards(session), 7000).catch((err) => {
         if (err instanceof HbeuError && err.status === 401) throw err
-        return [] as HbeuCard[]
+        return null
       }),
     ])
+    if (!user && !(cards && cards.some((card) => Boolean(card && (asText(card.account) || asText(card.sno)))))) {
+      throw new HbeuError('无法验证一卡通登录状态，请检查校园网络后重试。')
+    }
     if (user) {
       const sno = asText(user.sno ?? user.account ?? user.userName ?? user.username ?? user.studentNo)
       const name = asText(user.name ?? user.realName ?? user.userName ?? user.nickname)
@@ -175,32 +133,10 @@ export async function sessionFromAccessToken(rawToken: string): Promise<HbeuSess
     if (err instanceof HbeuError && err.status === 401) {
       throw new HbeuError('登录凭证无效，请重新登录。', 401)
     }
+    throw err
   }
 
   return session
-}
-
-export async function refreshHbeuSession(
-  session: HbeuSession,
-): Promise<HbeuSession | null> {
-  if (!session.refresh_token) return null
-  try {
-    const next = await tokenRequest({
-      grant_type: 'refresh_token',
-      refresh_token: session.refresh_token,
-      scope: 'all',
-      loginFrom: 'h5',
-    })
-    return {
-      ...next,
-      sno: next.sno || session.sno,
-      name: next.name || session.name,
-      id: next.id || session.id,
-      mobile: next.mobile || session.mobile,
-    }
-  } catch {
-    return null
-  }
 }
 
 async function hbeuRaw(
@@ -237,8 +173,7 @@ async function hbeuRaw(
     headers['Content-Type'] = 'application/json;charset=UTF-8'
     body = JSON.stringify(options.json)
   }
-  const res = await fetch(url, { method, headers, body })
-  const text = await res.text()
+  const { res, text } = await requestText(url, { method, headers, body })
   if (res.status === 401) {
     throw new HbeuError('一卡通校园服务登录已过期，请重新登录。', 401)
   }
@@ -251,9 +186,12 @@ async function hbeuRaw(
   if (!res.ok) {
     throw new HbeuError(`一卡通校园服务请求失败（${res.status}）。`, res.status)
   }
-  const envelope = json as { code?: number; msg?: string; message?: string; success?: boolean }
-  if (envelope && typeof envelope.code === 'number' && envelope.code !== 200 && envelope.code !== 0) {
-    throw new HbeuError(envelope.msg || envelope.message || '请求失败。', envelope.code)
+  if (!json || typeof json !== 'object' || Array.isArray(json)) throw new HbeuError('一卡通服务响应格式异常。', res.status)
+  const envelope = json as { code?: number | string; msg?: string; message?: string; success?: boolean }
+  const code = envelope && (typeof envelope.code === 'number' || (typeof envelope.code === 'string' && /^\d+$/.test(envelope.code)))
+    ? Number(envelope.code) : undefined
+  if (envelope && (envelope.success === false || (code !== undefined && code !== 200 && code !== 0))) {
+    throw new HbeuError(envelope.msg || envelope.message || '请求失败。', code ?? res.status)
   }
   return json
 }
@@ -276,7 +214,8 @@ export async function fetchHbeuCards(session: HbeuSession): Promise<HbeuCard[]> 
   const json = (await hbeuRaw(session, '/berserker-app/ykt/tsm/queryCard')) as {
     data?: { card?: HbeuCard[] }
   }
-  return json.data?.card ?? []
+  if (!Array.isArray(json.data?.card)) throw new HbeuError('一卡通卡包响应格式异常。')
+  return json.data.card.filter((card) => card && typeof card === 'object' && (asText(card.account) || asText(card.sno)))
 }
 
 export function cardBalance(card: HbeuCard): number {
@@ -292,7 +231,10 @@ export async function fetchHbeuUser(session: HbeuSession): Promise<Record<string
   const json = (await hbeuRaw(session, '/berserker-base/user')) as {
     data?: Record<string, unknown>
   }
-  return json.data ?? {}
+  if (!json.data || typeof json.data !== 'object' || Array.isArray(json.data) ||
+      ![json.data.id, json.data.userId, json.data.sno, json.data.account, json.data.studentNo, json.data.userName, json.data.username]
+        .some((value) => asText(value) !== '' && asText(value) !== '0')) throw new HbeuError('一卡通用户响应缺少账号标识。')
+  return json.data
 }
 
 export interface HbeuAppItem {
@@ -319,17 +261,23 @@ export async function fetchHbeuApps(session?: HbeuSession | null): Promise<HbeuA
   if (session?.access_token) {
     headers['synjones-auth'] = `bearer ${session.access_token}`
   }
-  const res = await fetch(
+  const { res, text } = await requestText(
     `${HBEU_BASE}/berserker-app/app/getAllApps?userType=user&synAccessSource=h5&platType=h5`,
     { headers },
   )
-  const text = await res.text()
+  if (!res.ok) throw new HbeuError(`一卡通服务目录请求失败（${res.status}）。`, res.status)
+  let json: { data?: HbeuAppItem[]; code?: string | number; message?: string; msg?: string; success?: boolean }
   try {
-    const json = JSON.parse(text) as { data?: HbeuAppItem[] }
-    return Array.isArray(json.data) ? json.data : []
+    json = JSON.parse(text)
   } catch {
-    return []
+    throw new HbeuError('一卡通服务目录返回异常。', res.status)
   }
+  if (!json || typeof json !== 'object' || json.success === false ||
+      (json.code !== undefined && ![0, 200].includes(Number(json.code)))) {
+    throw new HbeuError('一卡通服务目录请求失败。', Number(json?.code) || res.status)
+  }
+  if (!Array.isArray(json.data)) throw new HbeuError('一卡通服务目录响应格式异常。', res.status)
+  return json.data
 }
 
 export async function fetchChargeUser(

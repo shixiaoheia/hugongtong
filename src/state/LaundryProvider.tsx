@@ -9,7 +9,7 @@ import {
   useState,
   type ReactNode,
 } from 'react'
-import { alipayResultMessage, payWithAlipay } from '../services/alipay'
+import { alipayResultMessage, isAlipayAvailable, payWithAlipay } from '../services/alipay'
 import * as S from '../services/shehuitong'
 import * as U from '../services/ujing'
 
@@ -32,13 +32,13 @@ function errorMessage(err: unknown, fallback: string): string {
 }
 
 /** 「门店 · N号机」：U净 program/info 里拿得到才有值 */
-function ujingDeviceAutoName(program: U.UjingWasherProgram): string {
+function ujingDeviceAutoName(program: U.UjingDevice): string {
   return [program.storeName, program.deviceNo ? `${program.deviceNo}号机` : '']
     .filter(Boolean)
     .join(' · ')
 }
 
-function ujingFallbackName(program: U.UjingWasherProgram): string {
+function ujingFallbackName(program: U.UjingDevice): string {
   const id = program.deviceId || ''
   const short = id.length > 8 ? `${id.slice(0, 6)}…` : id
   return `U净洗衣机 ${program.deviceNo || short}`
@@ -76,6 +76,10 @@ export interface SavedLaundryDevice {
   modeId?: number
 }
 
+function matchesSavedPosition(device: SavedLaundryDevice, siteId: number, posId: number) {
+  return (!device.posId || posId === device.posId) && (!device.siteId || siteId === device.siteId)
+}
+
 export interface SavedLaundryDeviceStatus {
   statusText: string
   tone: 'green' | 'amber' | 'indigo' | 'grey'
@@ -95,7 +99,7 @@ interface LaundryContextValue {
   ujingSendCode: (mobile: string) => Promise<void>
   ujingLogin: (mobile: string, code: string) => Promise<void>
   ujingLogout: () => Promise<void>
-  ujingScan: (rawQr: string) => Promise<boolean>
+  ujingScan: (rawQr: string, expectedDeviceId?: string) => Promise<boolean>
   ujingCreateOrder: (washModelId: number) => Promise<void>
   ujingRefreshOrder: () => Promise<void>
   ujingPayOrder: () => Promise<void>
@@ -134,7 +138,7 @@ interface LaundryContextValue {
   shRefreshBalance: () => Promise<void>
   shSearchSites: (query: string) => Promise<S.ShehuitongSite[]>
   shSelectSite: (siteId: number) => Promise<boolean>
-  shScan: (rawQr: string) => Promise<boolean>
+  shScan: (rawQr: string, expected?: SavedLaundryDevice) => Promise<boolean>
   shStartOrder: () => Promise<void>
   shRefreshOrder: () => Promise<void>
   shControlOrder: (act: S.ShehuitongOrderAct) => Promise<void>
@@ -220,7 +224,7 @@ export function LaundryProvider({ children }: { children: ReactNode }) {
         ujingSessionRef.current = storedUjing
         setUjingSession(storedUjing)
       }
-      if (storedUState) {
+      if (storedUjing && storedUState) {
         try {
           const parsed = JSON.parse(storedUState) as UjingPersistedState
           if (parsed.program) setUjingProgram(parsed.program)
@@ -233,7 +237,7 @@ export function LaundryProvider({ children }: { children: ReactNode }) {
         shSessionRef.current = storedSh
         setShSession(storedSh)
       }
-      if (storedShState) {
+      if (storedSh && storedShState) {
         try {
           const parsed = JSON.parse(storedShState) as ShePersistedState
           if (parsed.pos) setShPos(parsed.pos)
@@ -288,9 +292,12 @@ export function LaundryProvider({ children }: { children: ReactNode }) {
 
   const clearUjingError = useCallback(() => setUjingError(null), [])
 
+  const ujingActionRef = useRef(false)
   const clearUjingState = useCallback(async (message: string | null = null) => {
     ujingSessionRef.current = null
     ujingOrderRef.current = null
+    ujingActionRef.current = false
+    setUjingBusy(null)
     setUjingSession(null)
     setUjingProgram(null)
     setUjingOrder(null)
@@ -320,6 +327,8 @@ export function LaundryProvider({ children }: { children: ReactNode }) {
     const session = await U.loginUjing(mobile, code)
     ujingSessionRef.current = session
     ujingOrderRef.current = null
+    ujingActionRef.current = false
+    setUjingBusy(null)
     setUjingSession(session)
     setUjingProgram(null)
     setUjingOrder(null)
@@ -332,46 +341,78 @@ export function LaundryProvider({ children }: { children: ReactNode }) {
   }, [clearUjingState])
 
   const ujingScan = useCallback(
-    async (rawQr: string): Promise<boolean> => {
+    async (rawQr: string, expectedDeviceId?: string): Promise<boolean> => {
       const session = ujingSessionRef.current
       if (!session) {
         setUjingError('请先登录 U净账号。')
         return false
       }
+      if (ujingActionRef.current) return false
+      ujingActionRef.current = true
       setUjingBusy('scan')
       setUjingError(null)
       try {
-        const program = await U.scanUjingWasher(session, rawQr)
+        const program = await U.scanUjingWasher(session, rawQr, expectedDeviceId)
+        if (ujingSessionRef.current !== session) return false
         setUjingProgram(program)
         await U.saveUjingSession(session)
-        return true
+        return ujingSessionRef.current === session
       } catch (err) {
+        if (ujingSessionRef.current !== session) return false
         setUjingError(await handleUjingFailure(err, '洗衣机二维码识别失败，请重试。'))
         return false
       } finally {
-        setUjingBusy(null)
+        if (ujingSessionRef.current === session) {
+          ujingActionRef.current = false
+          setUjingBusy(null)
+        }
       }
     },
     [handleUjingFailure],
   )
 
-  const ujingRefreshOrder = useCallback(async () => {
+  // 按下确认按钮时仍须是弹窗对应的账号和订单。同步上锁，避免连续点击重复发送。
+  const displayedOrderId = ujingOrder?.orderId
+  const runUjingOrderAction = useCallback(async (
+    action: string,
+    fallback: string,
+    work: (
+      session: U.UjingSession,
+      order: U.UjingWasherOrder,
+      current: () => boolean,
+      commit: (value: U.UjingWasherOrder) => void,
+    ) => Promise<void>,
+  ) => {
     const session = ujingSessionRef.current
     const order = ujingOrderRef.current
-    if (!session || !order) return
-    setUjingBusy((prev) => prev ?? 'refresh')
-    try {
-      const detail = await U.fetchUjingWasherOrder(session, order.orderId)
-      ujingOrderRef.current = detail
-      setUjingOrder(detail)
-      setUjingError(null)
-      await U.saveUjingSession(session)
-    } catch (err) {
-      setUjingError(await handleUjingFailure(err, '刷新订单失败，请稍后重试。'))
-    } finally {
-      setUjingBusy((prev) => (prev === 'refresh' ? null : prev))
+    if (!session || session !== ujingSession || !order || order.orderId !== displayedOrderId) return
+    if (ujingActionRef.current) return
+    ujingActionRef.current = true
+    const current = () => ujingSessionRef.current === session && ujingOrderRef.current?.orderId === order.orderId
+    const commit = (value: U.UjingWasherOrder) => {
+      if (!current() || value.orderId !== order.orderId) return
+      ujingOrderRef.current = value
+      setUjingOrder(value)
     }
-  }, [handleUjingFailure])
+    setUjingBusy(action)
+    setUjingError(null)
+    try {
+      await work(session, order, current, commit)
+      if (current()) await U.saveUjingSession(session)
+    } catch (err) {
+      if (current()) setUjingError(await handleUjingFailure(err, fallback))
+    } finally {
+      if (ujingSessionRef.current === session) {
+        ujingActionRef.current = false
+        setUjingBusy(null)
+      }
+    }
+  }, [displayedOrderId, handleUjingFailure, ujingSession])
+
+  const ujingRefreshOrder = useCallback(() =>
+    runUjingOrderAction('refresh', '刷新订单失败，请稍后重试。', async (session, order, _, commit) => {
+      commit(await U.fetchUjingWasherOrder(session, order.orderId))
+    }), [runUjingOrderAction])
 
   const ujingCreateOrder = useCallback(
     async (washModelId: number) => {
@@ -388,128 +429,86 @@ export function LaundryProvider({ children }: { children: ReactNode }) {
         setUjingError('还有一笔洗衣订单未结束，请先完成或取消当前订单。')
         return
       }
+      if (session !== ujingSession || ujingActionRef.current) return
+      ujingActionRef.current = true
       setUjingBusy('create')
       setUjingError(null)
       try {
         const created = await U.createUjingWasherOrder(session, ujingProgram, washModelId)
+        if (ujingSessionRef.current !== session) return
         ujingOrderRef.current = created
         setUjingOrder(created)
         await U.saveUjingSession(session)
         try {
+          if (ujingSessionRef.current !== session || ujingOrderRef.current !== created) return
           const detail = await U.fetchUjingWasherOrder(session, created.orderId)
+          if (ujingSessionRef.current !== session || ujingOrderRef.current !== created) return
           ujingOrderRef.current = detail
           setUjingOrder(detail)
         } catch {
           /* 保留已创建订单，等待刷新 */
         }
       } catch (err) {
+        if (ujingSessionRef.current !== session) return
         setUjingError(await handleUjingFailure(err, '创建订单失败，请稍后重试。'))
       } finally {
-        setUjingBusy(null)
+        if (ujingSessionRef.current === session) {
+          ujingActionRef.current = false
+          setUjingBusy(null)
+        }
       }
     },
-    [handleUjingFailure, ujingProgram],
+    [handleUjingFailure, ujingProgram, ujingSession],
   )
 
-  const ujingPayOrder = useCallback(async () => {
-    const session = ujingSessionRef.current
-    const order = ujingOrderRef.current
-    if (!session || !order) return
-    setUjingBusy('pay')
-    setUjingError(null)
-    try {
-      const orderInfo = await U.getUjingPaymentOrderInfo(session, order.orderId)
-      const result = await payWithAlipay(orderInfo)
-      if (result.resultStatus === '6001') {
-        setUjingError('已取消支付')
+  const ujingPayOrder = useCallback(() =>
+    runUjingOrderAction('pay', '支付宝支付失败，请稍后重试。', async (session, order, current, commit) => {
+      if (order.paid || !['pending', '10'].includes(order.status)) return
+      if (!isAlipayAvailable()) {
+        setUjingError('当前安装包未集成支付宝支付，请使用已集成支付能力的版本或官方应用完成订单。')
         return
       }
+      const orderInfo = await U.getUjingPaymentOrderInfo(session, order.orderId)
+      if (!current()) return
+      const result = await payWithAlipay(orderInfo)
+      if (!current()) return
       if (!['9000', '8000', '6004'].includes(result.resultStatus)) {
         setUjingError(alipayResultMessage(result))
         return
       }
-      let latest = order
       for (let i = 0; i < 8; i += 1) {
         await sleep(1500)
-        latest = await U.fetchUjingWasherOrder(session, order.orderId)
-        ujingOrderRef.current = latest
-        setUjingOrder(latest)
-        if (['20', '21', '40', '50'].includes(latest.status)) break
+        if (!current()) return
+        const latest = await U.fetchUjingWasherOrder(session, order.orderId)
+        if (!current()) return
+        commit(latest)
+        if (latest.status === '20') {
+          await sleep(1500)
+          if (!current() || ujingOrderRef.current !== latest) return
+          commit(await U.startUjingWasherOrder(session, order.orderId))
+          return
+        }
+        if (!['pending', '0', '10', '17'].includes(latest.status)) return
       }
-      if (latest.status === '20') {
-        await sleep(1500)
-        const started = await U.startUjingWasherOrder(session, order.orderId)
-        ujingOrderRef.current = started
-        setUjingOrder(started)
-      } else if (!['21', '40', '50'].includes(latest.status)) {
-        setUjingError('支付结果确认中，请稍后刷新订单；如已扣款会自动核对状态。')
-      }
-      await U.saveUjingSession(session)
-    } catch (err) {
-      setUjingError(await handleUjingFailure(err, '支付宝支付失败，请稍后重试。'))
-    } finally {
-      setUjingBusy(null)
-    }
-  }, [handleUjingFailure])
+      setUjingError('支付结果确认中，请稍后刷新订单；如已扣款会自动核对状态。')
+    }), [runUjingOrderAction])
 
-  const ujingStartOrder = useCallback(async () => {
-    const session = ujingSessionRef.current
-    const order = ujingOrderRef.current
-    if (!session || !order) return
-    setUjingBusy('start')
-    setUjingError(null)
-    try {
-      const started = await U.startUjingWasherOrder(session, order.orderId)
-      ujingOrderRef.current = started
-      setUjingOrder(started)
-      await U.saveUjingSession(session)
-    } catch (err) {
-      setUjingError(await handleUjingFailure(err, '启动洗衣机失败，请稍后重试。'))
-    } finally {
-      setUjingBusy(null)
-    }
-  }, [handleUjingFailure])
+  const ujingStartOrder = useCallback(() =>
+    runUjingOrderAction('start', '启动洗衣机失败，请稍后重试。', async (session, order, _, commit) => {
+      if (order.status === '20') commit(await U.startUjingWasherOrder(session, order.orderId))
+    }), [runUjingOrderAction])
 
-  const ujingStopOrder = useCallback(async () => {
-    const session = ujingSessionRef.current
-    const order = ujingOrderRef.current
-    if (!session || !order) return
-    setUjingBusy('stop')
-    setUjingError(null)
-    try {
-      const stopped = await U.stopUjingWasherOrder(session, order.orderId)
-      ujingOrderRef.current = stopped
-      setUjingOrder(stopped)
-      await U.saveUjingSession(session)
-    } catch (err) {
-      setUjingError(await handleUjingFailure(err, '提前停止失败，请稍后刷新订单。'))
-    } finally {
-      setUjingBusy(null)
-    }
-  }, [handleUjingFailure])
+  const ujingStopOrder = useCallback(() =>
+    runUjingOrderAction('stop', '提前停止失败，请稍后刷新订单。', async (session, order, _, commit) => {
+      if (['21', '40'].includes(order.status)) commit(await U.stopUjingWasherOrder(session, order.orderId))
+    }), [runUjingOrderAction])
 
-  const ujingCancelOrder = useCallback(async () => {
-    const session = ujingSessionRef.current
-    const order = ujingOrderRef.current
-    if (!session || !order) return
-    setUjingBusy('cancel')
-    setUjingError(null)
-    try {
+  const ujingCancelOrder = useCallback(() =>
+    runUjingOrderAction('cancel', '取消订单失败，请稍后重试。', async (session, order, _, commit) => {
+      if (!['pending', '10', '20'].includes(order.status)) return
       await U.cancelUjingWasherOrder(session, order.orderId)
-      const next: U.UjingWasherOrder = {
-        ...order,
-        status: 'cancelled',
-        statusText: '已取消',
-      }
-      ujingOrderRef.current = next
-      setUjingOrder(next)
-      await U.saveUjingSession(session)
-    } catch (err) {
-      setUjingError(await handleUjingFailure(err, '取消订单失败，请稍后重试。'))
-    } finally {
-      setUjingBusy(null)
-    }
-  }, [handleUjingFailure])
+      commit({ ...order, status: 'cancelled', statusText: '已取消' })
+    }), [runUjingOrderAction])
 
   const ujingClearOrder = useCallback(() => {
     ujingOrderRef.current = null
@@ -524,16 +523,18 @@ export function LaundryProvider({ children }: { children: ReactNode }) {
     if (!hydrated || !ujingSession || !activeUjingOrderId) return undefined
     const timer = setInterval(() => {
       const session = ujingSessionRef.current
-      if (!session) return
+      const snapshot = ujingOrderRef.current
+      if (!session || session !== ujingSession || snapshot?.orderId !== activeUjingOrderId || ujingActionRef.current) return
+      const current = () => ujingSessionRef.current === session && ujingOrderRef.current === snapshot && !ujingActionRef.current
       void U.fetchUjingWasherOrder(session, activeUjingOrderId)
         .then((detail) => {
-          if (ujingOrderRef.current?.orderId === detail.orderId) {
+          if (current()) {
             ujingOrderRef.current = detail
             setUjingOrder(detail)
           }
         })
         .catch((err) => {
-          if (err instanceof U.UjingError && err.authInvalid) {
+          if (current() && err instanceof U.UjingError && err.authInvalid) {
             void clearUjingState(err.message || 'U净登录已过期，请重新登录。')
           }
         })
@@ -545,8 +546,11 @@ export function LaundryProvider({ children }: { children: ReactNode }) {
 
   const clearShError = useCallback(() => setShError(null), [])
 
+  const shCreatingRef = useRef(false)
   const clearShState = useCallback(async (message: string | null = null) => {
     shSessionRef.current = null
+    shCreatingRef.current = false
+    setShBusy(null)
     shOrderRef.current = null
     setShSession(null)
     setShPos(null)
@@ -565,6 +569,8 @@ export function LaundryProvider({ children }: { children: ReactNode }) {
   }, [])
 
   const commitShSession = useCallback(async (session: S.ShehuitongSession) => {
+    // 请求持有稳定的会话引用，组件只接收快照。旧请求不能写回已退出的账号。
+    if (session !== shSessionRef.current) return
     const clone: S.ShehuitongSession = {
       ...session,
       cookies: { ...session.cookies },
@@ -572,7 +578,6 @@ export function LaundryProvider({ children }: { children: ReactNode }) {
       site: session.site ? { ...session.site } : null,
       purse: session.purse ? { ...session.purse } : null,
     }
-    shSessionRef.current = clone
     setShSession(clone)
     await S.saveShehuitongSession(clone)
   }, [])
@@ -607,6 +612,9 @@ export function LaundryProvider({ children }: { children: ReactNode }) {
         throw err
       }
       setShDiagnostics(S.getShehuitongDiagnosticsText() || null)
+      shSessionRef.current = session
+      shCreatingRef.current = false
+      setShBusy(null)
       shOrderRef.current = null
       setShOrder(null)
       setShPos(null)
@@ -642,10 +650,11 @@ export function LaundryProvider({ children }: { children: ReactNode }) {
       await S.resolveShehuitongSitePurse(session)
       await commitShSession(session)
     } catch (err) {
+      if (session !== shSessionRef.current) return
       setShError(await handleShFailure(err, '刷新钱包余额失败，请稍后重试。'))
       setShDiagnostics(S.getShehuitongDiagnosticsText() || null)
     } finally {
-      setShBusy(null)
+      if (session === shSessionRef.current) setShBusy(null)
     }
   }, [commitShSession, handleShFailure])
 
@@ -654,6 +663,7 @@ export function LaundryProvider({ children }: { children: ReactNode }) {
       const session = shSessionRef.current
       if (!session) return []
       const sites = await S.searchShehuitongSites(session, query)
+      if (session !== shSessionRef.current) return []
       await commitShSession(session).catch(() => undefined)
       return sites
     },
@@ -675,23 +685,25 @@ export function LaundryProvider({ children }: { children: ReactNode }) {
         await S.selectShehuitongSitePurse(session, siteId, purseNum)
         await S.resolveShehuitongSitePurse(session)
         await commitShSession(session)
+        if (session !== shSessionRef.current) return false
         if (!session.purse) {
           setShError('该网点暂未开通或绑定钱包，请在社慧通官方小程序开通后再试。')
           return false
         }
         return true
       } catch (err) {
+        if (session !== shSessionRef.current) return false
         setShError(await handleShFailure(err, '选择网点失败，请稍后重试。'))
         return false
       } finally {
-        setShBusy(null)
+        if (session === shSessionRef.current) setShBusy(null)
       }
     },
     [commitShSession, handleShFailure],
   )
 
   const shScan = useCallback(
-    async (rawQr: string): Promise<boolean> => {
+    async (rawQr: string, expected?: SavedLaundryDevice): Promise<boolean> => {
       const session = shSessionRef.current
       if (!session) {
         setShError('请先登录社慧通账号。')
@@ -701,6 +713,10 @@ export function LaundryProvider({ children }: { children: ReactNode }) {
       setShError(null)
       try {
         const { site, pos } = await S.scanShehuitongPos(session, rawQr)
+        if (session !== shSessionRef.current) return false
+        if (expected && !matchesSavedPosition(expected, site?.id ?? pos.siteId, pos.id)) {
+          throw new S.ShehuitongError('扫码结果与已保存的设备不匹配，请确认设备后重新添加')
+        }
         if (
           site &&
           site.id &&
@@ -720,6 +736,7 @@ export function LaundryProvider({ children }: { children: ReactNode }) {
         } catch (err) {
           if (err instanceof S.ShehuitongError && err.authInvalid) throw err
         }
+        if (session !== shSessionRef.current) return false
         setShPos({ site: session.site ?? { id: siteId, name: '' }, pos })
         setShQuote(quote)
         setShOptionIndex(0)
@@ -728,14 +745,16 @@ export function LaundryProvider({ children }: { children: ReactNode }) {
         setShDisIndex(-1)
         setShWashStatus(null)
         await commitShSession(session)
+        if (session !== shSessionRef.current) return false
         if (!pos.active) setShError(pos.unactiveDesc || '该设备当前暂停使用')
         else if (!quote.active && quote.notice) setShError(quote.notice)
         return true
       } catch (err) {
+        if (session !== shSessionRef.current) return false
         setShError(await handleShFailure(err, '社慧通设备二维码识别失败，请重试。'))
         return false
       } finally {
-        setShBusy(null)
+        if (session === shSessionRef.current) setShBusy(null)
       }
     },
     [commitShSession, handleShFailure],
@@ -744,6 +763,7 @@ export function LaundryProvider({ children }: { children: ReactNode }) {
   const shRefreshOrderInternal = useCallback(
     async (session: S.ShehuitongSession, serial: string) => {
       const detail = await S.fetchShehuitongOrder(session, serial)
+      if (session !== shSessionRef.current || shOrderRef.current?.serial !== serial) return detail
       shOrderRef.current = detail
       setShOrder(detail)
       return detail
@@ -754,7 +774,7 @@ export function LaundryProvider({ children }: { children: ReactNode }) {
   const shRefreshWashStatusInternal = useCallback(
     async (session: S.ShehuitongSession, serial: string) => {
       const status = await S.fetchShehuitongOrderLineStatus(session, serial)
-      setShWashStatus(status)
+      if (session === shSessionRef.current && shOrderRef.current?.serial === serial) setShWashStatus(status)
       return status
     },
     [],
@@ -777,9 +797,10 @@ export function LaundryProvider({ children }: { children: ReactNode }) {
       await S.refreshShehuitongPurse(session).catch(() => null)
       await commitShSession(session)
     } catch (err) {
+      if (session !== shSessionRef.current) return
       setShError(await handleShFailure(err, '刷新订单失败，请稍后重试。'))
     } finally {
-      setShBusy(null)
+      if (session === shSessionRef.current) setShBusy(null)
     }
   }, [commitShSession, handleShFailure, shPos, shRefreshOrderInternal, shRefreshWashStatusInternal])
 
@@ -809,6 +830,8 @@ export function LaundryProvider({ children }: { children: ReactNode }) {
       disinfectant: pickWash('disinfectant', shDisIndex),
       freeClean: false,
     }
+    if (shCreatingRef.current || shOrderRef.current || !shPos.pos.active || !shQuote.active) return
+    shCreatingRef.current = true
     setShBusy('start-order')
     setShError(null)
     try {
@@ -819,19 +842,25 @@ export function LaundryProvider({ children }: { children: ReactNode }) {
         shQuote.options.indexOf(option),
         wash,
       )
+      if (session !== shSessionRef.current) return
       shOrderRef.current = created
       setShOrder(created)
       setShWashStatus(null)
       await S.refreshShehuitongPurse(session).catch(() => null)
       await commitShSession(session)
+      if (session !== shSessionRef.current || shOrderRef.current !== created) return
       await shRefreshOrderInternal(session, created.serial).catch(() => created)
       if (S.isShehuitongWasher(shPos.pos) || created.sceneId === 3) {
         await shRefreshWashStatusInternal(session, created.serial).catch(() => null)
       }
     } catch (err) {
+      if (session !== shSessionRef.current) return
       setShError(await handleShFailure(err, '下单失败，请检查钱包余额后重试。'))
     } finally {
-      setShBusy(null)
+      if (session === shSessionRef.current) {
+        shCreatingRef.current = false
+        setShBusy(null)
+      }
     }
   }, [
     commitShSession,
@@ -849,6 +878,7 @@ export function LaundryProvider({ children }: { children: ReactNode }) {
   const shAfterOrderMutation = useCallback(
     async (session: S.ShehuitongSession, serial: string) => {
       await sleep(900)
+      if (session !== shSessionRef.current || shOrderRef.current?.serial !== serial) return
       const detail = await shRefreshOrderInternal(session, serial)
       if (
         S.shehuitongOrderActive(detail.stateId) &&
@@ -863,68 +893,72 @@ export function LaundryProvider({ children }: { children: ReactNode }) {
     [commitShSession, shPos, shRefreshOrderInternal, shRefreshWashStatusInternal],
   )
 
+  const displayedShSerial = shOrder?.serial
   const shControlOrder = useCallback(
     async (act: S.ShehuitongOrderAct) => {
       const session = shSessionRef.current
       const order = shOrderRef.current
-      if (!session || !order) return
+      if (!session || !order || order.serial !== displayedShSerial) return
       setShBusy(`control-${act}`)
       setShError(null)
       try {
         await S.controlShehuitongOrder(session, order.serial, act)
         await shAfterOrderMutation(session, order.serial)
       } catch (err) {
+        if (session !== shSessionRef.current) return
         setShError(await handleShFailure(err, '设备控制失败，请稍后刷新订单重试。'))
       } finally {
-        setShBusy(null)
+        if (session === shSessionRef.current) setShBusy(null)
       }
     },
-    [handleShFailure, shAfterOrderMutation],
+    [displayedShSerial, handleShFailure, shAfterOrderMutation],
   )
 
   const shStartWash = useCallback(async () => {
     const session = shSessionRef.current
     const order = shOrderRef.current
-    if (!session || !order) return
+    if (!session || !order || order.serial !== displayedShSerial) return
     setShBusy('start-wash')
     setShError(null)
     try {
       if (S.isShehuitongWasher(shPos?.pos) || order.sceneId === 3) {
-        const serial = shWashStatus?.orderSerial || order.serial
-        const posId = shWashStatus?.posId || order.posId || shPos?.pos.id || 0
+        const serial = order.serial
+        const posId = S.resolveWashPosition(order, shWashStatus, shPos?.pos.id)
         await S.startShehuitongWash(session, serial, posId)
       } else {
         await S.controlShehuitongOrder(session, order.serial, 2)
       }
       await shAfterOrderMutation(session, order.serial)
     } catch (err) {
+      if (session !== shSessionRef.current) return
       setShError(await handleShFailure(err, '开始清洗失败，请稍后刷新订单重试。'))
     } finally {
-      setShBusy(null)
+      if (session === shSessionRef.current) setShBusy(null)
     }
-  }, [handleShFailure, shAfterOrderMutation, shPos, shWashStatus])
+  }, [displayedShSerial, handleShFailure, shAfterOrderMutation, shPos, shWashStatus])
 
   const shStopWash = useCallback(async () => {
     const session = shSessionRef.current
     const order = shOrderRef.current
-    if (!session || !order) return
+    if (!session || !order || order.serial !== displayedShSerial) return
     setShBusy('stop-wash')
     setShError(null)
     try {
       if (S.isShehuitongWasher(shPos?.pos) || order.sceneId === 3) {
-        const serial = shWashStatus?.orderSerial || order.serial
-        const posId = shWashStatus?.posId || order.posId || shPos?.pos.id || 0
+        const serial = order.serial
+        const posId = S.resolveWashPosition(order, shWashStatus, shPos?.pos.id)
         await S.stopShehuitongWash(session, serial, posId)
       } else {
         await S.controlShehuitongOrder(session, order.serial, 4)
       }
       await shAfterOrderMutation(session, order.serial)
     } catch (err) {
+      if (session !== shSessionRef.current) return
       setShError(await handleShFailure(err, '停止清洗失败，请稍后刷新订单重试。'))
     } finally {
-      setShBusy(null)
+      if (session === shSessionRef.current) setShBusy(null)
     }
-  }, [handleShFailure, shAfterOrderMutation, shPos, shWashStatus])
+  }, [displayedShSerial, handleShFailure, shAfterOrderMutation, shPos, shWashStatus])
 
   const shClearOrder = useCallback(() => {
     shOrderRef.current = null
@@ -940,13 +974,13 @@ export function LaundryProvider({ children }: { children: ReactNode }) {
     if (!hydrated || !shSession || !activeShSerial) return undefined
     const poll = async () => {
       const session = shSessionRef.current
-      if (!session) return
+      if (!session || shOrderRef.current?.serial !== activeShSerial) return
+      const current = () => shSessionRef.current === session && shOrderRef.current?.serial === activeShSerial
       try {
         const detail = await S.fetchShehuitongOrder(session, activeShSerial)
-        if (shOrderRef.current?.serial === detail.serial) {
-          shOrderRef.current = detail
-          setShOrder(detail)
-        }
+        if (!current() || detail.serial !== activeShSerial) return
+        shOrderRef.current = detail
+        setShOrder(detail)
         if (
           S.shehuitongOrderActive(detail.stateId) &&
           (S.isShehuitongWasher(shPos?.pos) || detail.sceneId === 3)
@@ -954,13 +988,13 @@ export function LaundryProvider({ children }: { children: ReactNode }) {
           const status = await S.fetchShehuitongOrderLineStatus(session, activeShSerial).catch(
             () => null,
           )
-          if (status) setShWashStatus(status)
+          if (status && current()) setShWashStatus(status)
         } else if (!S.shehuitongOrderActive(detail.stateId)) {
           await S.refreshShehuitongPurse(session).catch(() => null)
           await commitShSession(session)
         }
       } catch (err) {
-        if (err instanceof S.ShehuitongError && err.authInvalid) {
+        if (current() && err instanceof S.ShehuitongError && err.authInvalid) {
           void clearShState(err.message || '社慧通登录已过期，请重新登录。')
         }
       }
@@ -987,7 +1021,10 @@ export function LaundryProvider({ children }: { children: ReactNode }) {
     async (rawQr: string, name?: string): Promise<SavedLaundryDevice> => {
       const session = ujingSessionRef.current
       if (!session) throw new U.UjingError('请先登录 U净账号。')
-      const program = await U.scanUjingWasher(session, rawQr)
+      const scanned = await U.scanUjingDevice(session, rawQr)
+      if (session !== ujingSessionRef.current) throw new U.UjingError('账号已切换，请重新扫码。')
+      const program = await U.describeUjingDevice(session, scanned)
+      if (session !== ujingSessionRef.current) throw new U.UjingError('账号已切换，请重新扫码。')
       const id = `ujing:${program.deviceId}`
       const autoName = ujingDeviceAutoName(program)
       const manualName = name?.trim()
@@ -1002,12 +1039,12 @@ export function LaundryProvider({ children }: { children: ReactNode }) {
         id,
         provider: 'ujing',
         name: resolvedName,
-        autoNamed: manualName ? false : !autoName,
+        autoNamed: !manualName && existing?.autoNamed !== false,
         rawQr: rawQr.trim(),
         addedAt: existing?.addedAt ?? Date.now(),
         deviceId: program.deviceId,
-        deviceNo: program.deviceNo,
-        location: program.storeName || program.deviceTypeName,
+        deviceNo: program.deviceNo || existing?.deviceNo,
+        location: program.storeName || existing?.location || program.deviceTypeName,
       }
       const next = existing
         ? savedDevicesRef.current.map((item) => (item.id === id ? device : item))
@@ -1030,6 +1067,7 @@ export function LaundryProvider({ children }: { children: ReactNode }) {
       const session = shSessionRef.current
       if (!session) throw new S.ShehuitongError('请先登录社慧通账号。')
       const { site, pos } = await S.scanShehuitongPos(session, rawQr)
+      if (session !== shSessionRef.current) throw new S.ShehuitongError('账号已切换，请重新扫码。')
       let siteId = site?.id ?? session.site?.id ?? pos.siteId
       if (
         site?.id &&
@@ -1042,6 +1080,7 @@ export function LaundryProvider({ children }: { children: ReactNode }) {
       if (!siteId) siteId = pos.siteId
       if (site) session.site = site
       await commitShSession(session)
+      if (session !== shSessionRef.current) throw new S.ShehuitongError('账号已切换，请重新扫码。')
       const id = `shehuitong:${siteId}:${pos.id}`
       const cleanName =
         name?.trim() || [site?.name, pos.name].filter(Boolean).join(' · ') || `社慧通设备 ${pos.id}`
@@ -1077,7 +1116,7 @@ export function LaundryProvider({ children }: { children: ReactNode }) {
       const trimmed = name.trim().slice(0, 30)
       if (!trimmed) return
       const next = savedDevicesRef.current.map((item) =>
-        item.id === id ? { ...item, name: trimmed } : item,
+        item.id === id && item.name !== trimmed ? { ...item, name: trimmed, autoNamed: false } : item,
       )
       commitSavedDevices(next)
     },
@@ -1106,10 +1145,16 @@ export function LaundryProvider({ children }: { children: ReactNode }) {
     refreshingDevicesRef.current = true
     try {
       for (const device of list) {
+        if (!savedDevicesRef.current.includes(device)) continue
         const previous = deviceStatusesRef.current[device.id]
         try {
-          if (device.provider === 'ujing' && uSession) {
-            const program = await U.scanUjingWasher(uSession, device.rawQr)
+          if (device.provider === 'ujing' && uSession && uSession === ujingSessionRef.current) {
+            const program = await U.scanUjingDevice(uSession, device.rawQr)
+            if (uSession !== ujingSessionRef.current || !savedDevicesRef.current.includes(device)) continue
+            if (device.deviceId && program.deviceId !== device.deviceId) {
+              setDeviceStatus(device.id, { statusText: '设备不匹配，请重新添加', tone: 'grey', updatedAt: Date.now() })
+              continue
+            }
             setDeviceStatus(device.id, {
               statusText: program.createOrderEnabled
                 ? program.reason || '空闲可用'
@@ -1118,8 +1163,10 @@ export function LaundryProvider({ children }: { children: ReactNode }) {
               updatedAt: Date.now(),
             })
             // 之前没拿到设备名（只剩哈希串）的，补全成「门店 · N号机」
-            if (device.autoNamed) {
-              const autoName = ujingDeviceAutoName(program)
+            if (device.autoNamed && (!device.deviceNo || !device.location)) {
+              const details = await U.describeUjingDevice(uSession, program)
+              if (uSession !== ujingSessionRef.current || !savedDevicesRef.current.includes(device)) continue
+              const autoName = ujingDeviceAutoName(details)
               if (autoName) {
                 commitSavedDevices(
                   savedDevicesRef.current.map((item) =>
@@ -1127,17 +1174,21 @@ export function LaundryProvider({ children }: { children: ReactNode }) {
                       ? {
                           ...item,
                           name: autoName,
-                          autoNamed: false,
-                          deviceNo: program.deviceNo || item.deviceNo,
-                          location: program.storeName || item.location,
+                          deviceNo: details.deviceNo || item.deviceNo,
+                          location: details.storeName || item.location,
                         }
                       : item,
                   ),
                 )
               }
             }
-          } else if (device.provider === 'shehuitong' && sSession) {
-            const { pos } = await S.scanShehuitongPos(sSession, device.rawQr)
+          } else if (device.provider === 'shehuitong' && sSession && sSession === shSessionRef.current) {
+            const { site, pos } = await S.scanShehuitongPos(sSession, device.rawQr)
+            if (sSession !== shSessionRef.current || !savedDevicesRef.current.includes(device)) continue
+            if (!matchesSavedPosition(device, site?.id ?? pos.siteId, pos.id)) {
+              setDeviceStatus(device.id, { statusText: '设备不匹配，请重新添加', tone: 'grey', updatedAt: Date.now() })
+              continue
+            }
             setDeviceStatus(device.id, {
               statusText: pos.active ? '空闲可用' : pos.unactiveDesc || '暂停使用',
               tone: pos.active ? 'green' : 'amber',
@@ -1145,10 +1196,12 @@ export function LaundryProvider({ children }: { children: ReactNode }) {
             })
           }
         } catch (err) {
+          if (!savedDevicesRef.current.includes(device)) continue
+          if (device.provider === 'ujing' ? uSession !== ujingSessionRef.current : sSession !== shSessionRef.current) continue
           // 会话过期这类问题交给上层提示；偶发失败时保留上一次已知状态，不要一直显示「状态未知」
           if (err instanceof U.UjingError && err.authInvalid && device.provider === 'ujing') {
             await clearUjingState(err.message || 'U净登录已过期，请重新登录。')
-            return
+            continue
           }
           if (!previous) {
             setDeviceStatus(device.id, {

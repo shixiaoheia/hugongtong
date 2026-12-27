@@ -1,4 +1,4 @@
-import AsyncStorage from '@react-native-async-storage/async-storage'
+import { secretStorage } from './secretStorage'
 import * as SecureStore from 'expo-secure-store'
 import { cookieFetch, type CookieJar } from './cookieFetch'
 
@@ -298,6 +298,12 @@ function parsePurse(raw: unknown, fallback?: ShehuitongPurse | null): Shehuitong
   }
 }
 
+function readFlag(value: unknown, missing = false): boolean {
+  if (value === undefined) return missing
+  return value === true || value === 1 ||
+    (typeof value === 'string' && /^(true|1)$/i.test(value.trim()))
+}
+
 function parsePos(raw: unknown, siteId: number): ShehuitongPos | null {
   const row = asRecord(raw)
   const id = pickInt(row, 'ID', 'id')
@@ -312,7 +318,7 @@ function parsePos(raw: unknown, siteId: number): ShehuitongPos | null {
     siteId: pickInt(row, 'SiteID', 'siteId') || siteId,
     modeId: pickInt(mode, 'ID', 'id'),
     quoteNum: pickInt(row, 'QuoteNum', 'quoteNum'),
-    active: activeRaw === undefined ? true : Boolean(activeRaw),
+    active: readFlag(activeRaw, true),
     unactiveDesc: pickString(row, 'UnactiveDesc', 'unactiveDesc') || pickString(status, 'Name'),
   }
 }
@@ -355,10 +361,10 @@ function parseOrder(raw: unknown, fallbackSerial = ''): ShehuitongOrder {
   const row = asRecord(raw)
   const stateRaw = row.State ?? row.state
   const stateRow = asRecord(stateRaw)
-  let stateId = -1
-  if (stateRow.ID !== undefined) stateId = pickInt(stateRow, 'ID')
-  else if (typeof stateRaw === 'number') stateId = Math.trunc(stateRaw)
-  else if (row.StateID !== undefined) stateId = pickInt(row, 'StateID')
+  const stateValue = stateRow.ID ?? stateRow.id ?? row.StateID ?? stateRaw
+  const parsed = typeof stateValue === 'string' && /^\d+$/.test(stateValue.trim())
+    ? Number(stateValue) : stateValue
+  const stateId = typeof parsed === 'number' && Number.isSafeInteger(parsed) ? parsed : -1
   const stateName = pickString(stateRow, 'Name') || shehuitongOrderStateLabel(stateId)
   const tradeStatus = asRecord(row.TradeStatus ?? row.tradeStatus)
   const used = asRecord(row.Used ?? row.used)
@@ -497,8 +503,11 @@ async function sheRequest(
       throw new ShehuitongError('响应不是合法 JSON，结果未确认')
     }
     const json = asRecord(decoded)
-    const code = typeof json.code === 'number' ? json.code : Number.NaN
-    if (!Number.isFinite(code)) throw new ShehuitongError('响应缺少有效成功码，结果未确认')
+    const code = typeof json.code === 'string' && /^-?\d+$/.test(json.code.trim())
+      ? Number(json.code) : json.code
+    if (typeof code !== 'number' || !Number.isSafeInteger(code)) {
+      throw new ShehuitongError('响应缺少有效成功码，结果未确认')
+    }
     const msg = pickString(json, 'msg', 'message')
     const allowed = options.allowCodes ?? [0]
     if (code === 401 || /(未知登录|请先登录|请重新登录|登录已过期)/.test(msg)) {
@@ -514,8 +523,8 @@ async function sheRequest(
         path: err.step ?? path,
         http: httpStatus,
         code: err.code ? Number(err.code) : null,
-        message: err.message,
-        body: rawText.slice(0, 240),
+        message: '服务请求失败（详细响应仅在当前操作中显示）',
+        body: `响应正文已隐藏（${rawText.length} 字符）`,
       }
       throw err
     }
@@ -535,12 +544,12 @@ const PENDING_COOKIE_TTL_MS = 10 * 60 * 1000
 async function persistPendingCookies(phone: string, cookies: CookieJar): Promise<void> {
   try {
     if (Object.keys(cookies).length) {
-      await AsyncStorage.setItem(
+      await secretStorage.setItem(
         PENDING_COOKIE_KEY,
         JSON.stringify({ phone, cookies, at: Date.now() }),
       )
     } else {
-      await AsyncStorage.removeItem(PENDING_COOKIE_KEY)
+      await secretStorage.removeItem(PENDING_COOKIE_KEY)
     }
   } catch {
     /* 忽略本地缓存失败，内存里的 pendingAuthCookies 仍然可用 */
@@ -549,7 +558,7 @@ async function persistPendingCookies(phone: string, cookies: CookieJar): Promise
 
 async function restorePendingCookies(phone: string): Promise<CookieJar> {
   try {
-    const raw = await AsyncStorage.getItem(PENDING_COOKIE_KEY)
+    const raw = await secretStorage.getItem(PENDING_COOKIE_KEY)
     if (!raw) return {}
     const parsed = JSON.parse(raw) as { phone?: string; cookies?: CookieJar; at?: number }
     if (!parsed || parsed.phone !== phone) return {}
@@ -850,7 +859,7 @@ export async function loginShehuitong(phone: string, code: string): Promise<Sheh
     // 后续补全网点/钱包的接口若报「未登录」，不能把已经成功的登录判成失败，
     // 否则用户会卡在「未知登录」重试。保留会话，让页面上的「刷新」再试即可。
     if (err instanceof ShehuitongError) {
-      holder.bindingError = err.message
+      holder.bindingError = '绑定请求失败（详细响应已隐藏）'
       holder.bindingStep = err.step
     }
   }
@@ -938,7 +947,7 @@ export async function fetchShehuitongQuote(
   return {
     sceneId: pickInt(scene, 'ID'),
     sceneName: pickString(scene, 'Name'),
-    active: data.Active === undefined ? true : Boolean(data.Active),
+    active: readFlag(data.Active, true),
     notice: pickString(data, 'Notice'),
     price,
     qty,
@@ -1000,8 +1009,9 @@ export async function fetchShehuitongOrder(
 ): Promise<ShehuitongOrder> {
   const res = await sheRequest(session, 'GET', `/purse/selected/order/${encodeURIComponent(serial)}.wise`)
   const data = asRecord(res.data)
-  const order = parseOrder(data, serial)
-  if (!order.serial) throw new ShehuitongError('订单详情缺少订单号，结果未确认')
+  const order = parseOrder(data.Order ?? data, serial)
+  if (order.serial !== serial) throw new ShehuitongError('订单响应标识不匹配，请刷新后重试')
+  if (order.stateId < 0) throw new ShehuitongError('订单详情缺少状态，结果未确认')
   return order
 }
 
@@ -1015,12 +1025,28 @@ export async function fetchShehuitongOrderLineStatus(
     `/purse/selected/order/${encodeURIComponent(serial)}.wise/lineStatus`,
   )
   const data = asRecord(res.data)
+  const orderSerial = pickString(data, 'OrderSerial', 'Serial') || serial
+  if (orderSerial !== serial) throw new ShehuitongError('设备状态与当前订单不匹配，请刷新后重试')
   return {
-    orderSerial: pickString(data, 'OrderSerial', 'Serial') || serial,
+    orderSerial,
     posId: pickInt(data, 'PosID', 'PosId'),
-    startStatus: Boolean(data.StartStatus),
-    stopStatus: Boolean(data.StopStatus),
+    startStatus: readFlag(data.StartStatus),
+    stopStatus: readFlag(data.StopStatus),
   }
+}
+
+export function resolveWashPosition(
+  order: ShehuitongOrder,
+  status: ShehuitongOrderLineStatus | null,
+  scannedPosId?: number,
+): number {
+  if (status && (status.orderSerial !== order.serial ||
+    (status.posId && order.posId && status.posId !== order.posId))) {
+    throw new ShehuitongError('设备状态与当前订单不匹配，请刷新后重试')
+  }
+  const posId = order.posId || status?.posId || scannedPosId
+  if (!posId || posId < 0) throw new ShehuitongError('无法确认订单设备，请刷新订单')
+  return posId
 }
 
 export async function startShehuitongWash(

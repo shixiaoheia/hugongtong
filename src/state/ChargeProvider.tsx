@@ -1,4 +1,5 @@
 import AsyncStorage from '@react-native-async-storage/async-storage'
+import { secretStorage } from '../services/secretStorage'
 import {
   createContext,
   useCallback,
@@ -65,17 +66,15 @@ export function ChargeProvider({ children }: { children: ReactNode }) {
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const tokenRef = useRef<string | null>(null)
+  const loginAttemptRef = useRef(0)
 
-  useEffect(() => {
-    tokenRef.current = token
-  }, [token])
 
   useEffect(() => {
     let cancelled = false
     ;(async () => {
       const [storedToken, storedBinds] = await Promise.all([
-        AsyncStorage.getItem(TOKEN_KEY),
-        AsyncStorage.getItem(BINDS_KEY),
+        secretStorage.getItem(TOKEN_KEY),
+        AsyncStorage.getItem(BINDS_KEY).catch(() => null),
       ])
       if (cancelled) return
       const nextToken = storedToken
@@ -86,8 +85,10 @@ export function ChargeProvider({ children }: { children: ReactNode }) {
           setBinds({})
         }
       }
-      setToken(nextToken)
-      tokenRef.current = nextToken
+      if (loginAttemptRef.current === 0) {
+        setToken(nextToken)
+        tokenRef.current = nextToken
+      }
       setHydrated(true)
     })()
     return () => {
@@ -96,19 +97,23 @@ export function ChargeProvider({ children }: { children: ReactNode }) {
   }, [])
 
   const invalidateToken = useCallback(async (message?: string) => {
+    loginAttemptRef.current++
     setToken(null)
     tokenRef.current = null
+    setLoading(false)
     setUserInfo(null)
+    setBalance('0.00')
     setCurrentUse([])
     setDevices([])
     setBills([])
     setRecords([])
     setError(message || '充电登录已过期，请重新导入登录令牌。')
-    await AsyncStorage.removeItem(TOKEN_KEY).catch(() => undefined)
+    await secretStorage.removeItem(TOKEN_KEY).catch((err) => setError(err instanceof Error ? err.message : '本地登录凭据清除失败'))
   }, [])
 
   const refresh = useCallback(async () => {
     const current = tokenRef.current
+    const attempt = loginAttemptRef.current
     if (!current) return
     setLoading(true)
     setError(null)
@@ -121,6 +126,7 @@ export function ChargeProvider({ children }: { children: ReactNode }) {
         W.wpChargeRecords(current, 1, 40),
         W.wpTransactionRecords(current, 1, 50),
       ])
+      if (tokenRef.current !== current || loginAttemptRef.current !== attempt) return
       const unauthorized = results.find(
         (item): item is PromiseRejectedResult =>
           item.status === 'rejected' &&
@@ -150,13 +156,14 @@ export function ChargeProvider({ children }: { children: ReactNode }) {
         }
       }
     } catch (err) {
+      if (tokenRef.current !== current || loginAttemptRef.current !== attempt) return
       if (err instanceof W.WashpayerError && err.status === 401) {
         await invalidateToken(err.message)
       } else {
         setError(err instanceof Error ? err.message : '充电服务请求失败')
       }
     } finally {
-      setLoading(false)
+      if (tokenRef.current === current && loginAttemptRef.current === attempt) setLoading(false)
     }
   }, [invalidateToken])
 
@@ -167,11 +174,13 @@ export function ChargeProvider({ children }: { children: ReactNode }) {
 
   const refreshCurrent = useCallback(async () => {
     const current = tokenRef.current
+    const attempt = loginAttemptRef.current
     if (!current) return
     try {
       const use = await W.wpCurrentUse(current, 1, 10)
-      setCurrentUse(use.dataList)
+      if (tokenRef.current === current && loginAttemptRef.current === attempt) setCurrentUse(use.dataList)
     } catch (err) {
+      if (tokenRef.current !== current || loginAttemptRef.current !== attempt) return
       if (err instanceof W.WashpayerError && err.status === 401) {
         await invalidateToken(err.message)
       }
@@ -182,17 +191,27 @@ export function ChargeProvider({ children }: { children: ReactNode }) {
     const next = input.trim()
     if (!next) throw new W.WashpayerError('请粘贴登录令牌')
     setError(null)
+    const attempt = ++loginAttemptRef.current
+    setLoading(false)
     const info = await W.wpUserInfo(next)
+    if (attempt !== loginAttemptRef.current) return
+    await secretStorage.setItem(TOKEN_KEY, next)
+    if (attempt !== loginAttemptRef.current) return
+    setCurrentUse([])
+    setDevices([])
+    setBills([])
+    setRecords([])
     setToken(next)
     tokenRef.current = next
     setUserInfo(info)
     setBalance(normalizeBalance(info.balance) ?? '0.00')
-    await AsyncStorage.setItem(TOKEN_KEY, next).catch(() => undefined)
   }, [])
 
   const logout = useCallback(async () => {
+    loginAttemptRef.current++
     setToken(null)
     tokenRef.current = null
+    setLoading(false)
     setUserInfo(null)
     setBalance('0.00')
     setCurrentUse([])
@@ -200,7 +219,7 @@ export function ChargeProvider({ children }: { children: ReactNode }) {
     setBills([])
     setRecords([])
     setError(null)
-    await AsyncStorage.removeItem(TOKEN_KEY).catch(() => undefined)
+    await secretStorage.removeItem(TOKEN_KEY).catch((err) => setError(err instanceof Error ? err.message : '本地登录凭据清除失败'))
   }, [])
 
   const persistBinds = useCallback(async (next: Record<string, BoundCharger>) => {

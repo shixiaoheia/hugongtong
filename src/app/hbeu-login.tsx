@@ -1,3 +1,4 @@
+import { isEhallLoggedUrl } from '../utils/serviceLinks'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { PressableScale } from '../components/PressableScale'
 import AsyncStorage from '@react-native-async-storage/async-storage'
@@ -14,7 +15,6 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import {
   WebView,
   type WebViewMessageEvent,
-  type WebViewNavigation,
 } from 'react-native-webview'
 import { useTheme } from '../state/ThemeProvider'
 import { useUtility } from '../state/UtilityProvider'
@@ -42,35 +42,21 @@ const EHALL_READY_JS = String.raw`(function(){
   function isLoginPath(path) {
     return /^\/(?:login|caslogin|logout|auth)(?:\/|$)/i.test(path || '');
   }
-  function checkRemember() {
-    try {
-      var host = (window.location.hostname || '').toLowerCase();
-      if (host.indexOf('authserver.hbeu.edu.cn') === -1 && host.indexOf('ehall.hbeu.edu.cn') === -1) return;
-      var box = document.getElementById('rememberMe') ||
-        document.querySelector('input[name="rememberMe"]') ||
-        document.querySelector('input[type="checkbox"][id*="remember" i]');
-      if (box && !box.checked) {
-        box.checked = true;
-        try { box.dispatchEvent(new Event('change', { bubbles: true })); } catch (e) {}
-        try { box.dispatchEvent(new Event('input', { bubbles: true })); } catch (e) {}
-      }
-    } catch (e) {}
-  }
   function check() {
     try {
-      checkRemember();
       var host = (window.location.hostname || '').toLowerCase();
-      if (host !== 'ehall.hbeu.edu.cn') return;
+      if (host !== 'ehall.hbeu.edu.cn' || window.location.origin !== 'https://ehall.hbeu.edu.cn') return;
       var path = window.location.pathname || '';
       if (isLoginPath(path)) return;
       var href = window.location.href || '';
       if (/authserver\.hbeu\.edu\.cn|\/authserver\//i.test(href)) return;
       var ready = document.readyState;
-      if (ready === 'loading') return;
+      if (ready === 'loading' || !document.body || !document.body.children.length) return;
+      var password = document.querySelector('input[type=password]');
+      if (password && password.getClientRects().length) return;
       post('hgt-ehall-ready:' + href);
     } catch (e) {}
   }
-  setInterval(checkRemember, 700);
   try {
     var originalPush = history.pushState;
     history.pushState = function () {
@@ -88,17 +74,6 @@ const EHALL_READY_JS = String.raw`(function(){
   document.addEventListener('DOMContentLoaded', check);
   setTimeout(check, 80);
 })();true;`
-
-function isEhallLoggedUrl(url: string): boolean {
-  try {
-    const parsed = new URL(url)
-    if (parsed.hostname.toLowerCase() !== 'ehall.hbeu.edu.cn') return false
-    if (/^\/(?:login|caslogin|logout|auth)(?:\/|$)/i.test(parsed.pathname)) return false
-    return true
-  } catch {
-    return false
-  }
-}
 
 export default function HbeuLoginScreen() {
   const { colors, mode } = useTheme()
@@ -170,16 +145,6 @@ export default function HbeuLoginScreen() {
     router.replace('/timetable')
   }, [])
 
-  const onNavigationStateChange = useCallback(
-    (nav: WebViewNavigation) => {
-      if (done || handled.current) return
-      if (!nav.loading && isEhallLoggedUrl(nav.url)) {
-        void finishEhallLogin()
-      }
-    },
-    [done, finishEhallLogin],
-  )
-
   const onMessage = useCallback(
     (event: WebViewMessageEvent) => {
       const data = event.nativeEvent.data || ''
@@ -188,7 +153,7 @@ export default function HbeuLoginScreen() {
         setWebDialog(dialog)
         return
       }
-      if (data.startsWith('hgt-ehall-ready:')) {
+      if (data.startsWith('hgt-ehall-ready:') && isEhallLoggedUrl(event.nativeEvent.url)) {
         void finishEhallLogin()
       }
     },
@@ -281,7 +246,6 @@ export default function HbeuLoginScreen() {
           setSupportMultipleWindows={false}
           injectedJavaScriptBeforeContentLoaded={EHALL_READY_JS}
           injectedJavaScript={EHALL_READY_JS}
-          onNavigationStateChange={onNavigationStateChange}
           onMessage={onMessage}
           onLoadStart={() => {
             setError(null)

@@ -1,7 +1,8 @@
-import AsyncStorage from '@react-native-async-storage/async-storage'
 import { fromByteArray, toByteArray } from 'base64-js'
 import { File, Paths, UploadType } from 'expo-file-system'
 import { fetch as expoFetch } from 'expo/fetch'
+import { secretStorage } from './secretStorage'
+import { requestText } from '../utils/http'
 
 export const AI_ORIGIN = 'http://172.28.23.1'
 export const AI_AUTH_URL = 'http://172.28.23.1:8080/casclient/caslogin.jsp'
@@ -163,7 +164,7 @@ export function tokenNeedsRefresh(token: string, marginMs = 60000): boolean {
 
 export async function loadDeepSeekSession(): Promise<DeepSeekSession | null> {
   try {
-    const raw = await AsyncStorage.getItem(DEEPSEEK_SESSION_KEY)
+    const raw = await secretStorage.getItem(DEEPSEEK_SESSION_KEY)
     if (!raw) return null
     const parsed = asRecord(JSON.parse(raw))
     const accessToken = asString(parsed.accessToken)
@@ -180,13 +181,13 @@ export async function loadDeepSeekSession(): Promise<DeepSeekSession | null> {
 }
 
 export async function saveDeepSeekSession(session: DeepSeekSession): Promise<void> {
-  await AsyncStorage.setItem(DEEPSEEK_SESSION_KEY, JSON.stringify(session)).catch(
+  await secretStorage.setItem(DEEPSEEK_SESSION_KEY, JSON.stringify(session)).catch(
     () => undefined,
   )
 }
 
 export async function clearDeepSeekSession(): Promise<void> {
-  await AsyncStorage.removeItem(DEEPSEEK_SESSION_KEY).catch(() => undefined)
+  await secretStorage.removeItem(DEEPSEEK_SESSION_KEY).catch(() => undefined)
 }
 
 export async function refreshDeepSeekSession(
@@ -194,13 +195,13 @@ export async function refreshDeepSeekSession(
 ): Promise<DeepSeekSession | null> {
   if (!session.refreshToken) return null
   try {
-    const res = await fetch(`${AI_API_BASE}/refresh-token`, {
+    const { res, text } = await requestText(`${AI_API_BASE}/refresh-token`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ refresh_token: session.refreshToken }),
     })
     if (!res.ok) return null
-    const json = asRecord(await res.json())
+    const json = asRecord(JSON.parse(text))
     const data = asRecord(json.data)
     const accessToken = asString(data.access_token)
     if (!accessToken) return null
@@ -224,8 +225,9 @@ async function apiRequest<T>(
   const method = options.method || 'GET'
   const hasBody = options.body !== undefined
   let res: Response
+  let text: string
   try {
-    res = await fetch(`${AI_API_BASE}${path}`, {
+    const received = await requestText(`${AI_API_BASE}${path}`, {
       method,
       headers: {
         Authorization: `Bearer ${token}`,
@@ -234,10 +236,11 @@ async function apiRequest<T>(
       },
       body: hasBody ? JSON.stringify(options.body) : undefined,
     })
+    res = received.res
+    text = received.text
   } catch {
     throw new DeepSeekApiError(0, '无法连接 AI 平台，请确认已连接校园网后重试。', 'network_error')
   }
-  const text = await res.text()
   let json: JsonRecord | null = null
   if (text) {
     try {
@@ -258,8 +261,9 @@ async function apiRequest<T>(
           : `AI 服务请求失败（${res.status}）。`)
     throw new DeepSeekApiError(res.status, message, asString(json?.code))
   }
-  if (res.status === 204 || !text) return undefined as T
-  return (json ?? ({} as JsonRecord)) as T
+  if (res.status === 204) return undefined as T
+  if (!json) throw new DeepSeekApiError(res.status, 'AI 服务返回的内容不是有效数据。')
+  return json as T
 }
 
 export async function fetchDeepSeekProfile(token: string): Promise<DeepSeekProfile> {

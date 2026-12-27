@@ -57,7 +57,8 @@
           "cameraPermission": "允许湖工通使用相机，用于扫码绑定设备、扫码充电以及网页内拍照上传。"
         }
       ],
-      "./plugins/with-paper-fonts"
+      "./plugins/with-paper-fonts",
+      "./plugins/with-alipay"
     ]
   }
 }

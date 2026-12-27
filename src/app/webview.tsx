@@ -1,3 +1,6 @@
+import { checkoutTickets } from '../services/checkoutTicket'
+import type { CheckoutTicket } from '../utils/checkoutTicket'
+import { isHbeuPortalUrl, isEhallLoggedUrl, isWashpayerUrl, parseWebUrl, replacePortalToken } from '../utils/serviceLinks'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { PressableScale } from '../components/PressableScale'
 import { router, useLocalSearchParams } from 'expo-router'
@@ -48,6 +51,7 @@ const AUTO_PAY_JS = String.raw`(function(){
   }
   window.__hgtAutoPayInstalled = true;
   var attempts = 0;
+  var opened = false;
   function isVisible(el) {
     try {
       if (!el || el.tagName === 'BODY' || el.tagName === 'HTML') return false;
@@ -58,22 +62,14 @@ const AUTO_PAY_JS = String.raw`(function(){
     } catch (e) { return false; }
   }
   function tryOpen() {
+    if (opened || location.protocol !== 'https:' || !/(^|\.)washpayer\.com$/i.test(location.hostname) || location.port) return false;
     try {
       var links = document.querySelectorAll('a[href]');
       for (var i = 0; i < links.length; i++) {
         var href = links[i].getAttribute('href') || '';
         if (/^(weixin|wxpay|wechat|alipays):/i.test(href) && isVisible(links[i])) {
+          opened = true;
           links[i].click();
-          return true;
-        }
-      }
-      var candidates = document.querySelectorAll('a,button,uni-button,uni-view,div,span');
-      for (var j = 0; j < candidates.length; j++) {
-        var el = candidates[j];
-        if (!isVisible(el)) continue;
-        var text = String(el.innerText || el.textContent || '').replace(/\s+/g, '');
-        if (text && text.length <= 12 && /^(立即支付|立即付款|打开微信|打开微信支付|去支付|确认支付|立即充值|支付)$/.test(text)) {
-          el.click();
           return true;
         }
       }
@@ -214,7 +210,7 @@ const HBEU_TOKEN_HOOK_JS = String.raw`(function(){
 
   function check() {
     try {
-      if (window.location.hostname.indexOf('hghxyx.hbeu.edu.cn') === -1) return;
+      if (window.location.origin !== 'https://hghxyx.hbeu.edu.cn') return;
       var href = window.location.href;
       var path = window.location.pathname || '';
       var isAuthPath = path.indexOf('/berserker-auth/cas/login') === 0 || path.indexOf('/berserker-auth/cas/callback') === 0;
@@ -263,8 +259,10 @@ const EHALL_SYNC_JS = String.raw`(function(){
   function check() {
     try {
       var host = (window.location.hostname || '').toLowerCase();
-      if (host !== 'ehall.hbeu.edu.cn') return;
-      if (document.readyState === 'loading') return;
+      if (host !== 'ehall.hbeu.edu.cn' || window.location.origin !== 'https://ehall.hbeu.edu.cn') return;
+      if (document.readyState === 'loading' || !document.body || !document.body.children.length) return;
+      var password = document.querySelector('input[type=password]');
+      if (password && password.getClientRects().length) return;
       var path = window.location.pathname || '';
       if (/^\/(?:login|caslogin|logout|auth)(?:\/|$)/i.test(path)) return;
       var href = window.location.href || '';
@@ -572,8 +570,8 @@ const XGXT_DONE_GUARD_JS = String.raw`(function(){
 })();true;`
 
 function buildPayCookieScript(token: string): string {
-  const safeToken = JSON.stringify(token || '')
-  return `(function(){try{if(!location.hostname||location.hostname.indexOf('washpayer.com')<0)return;var t=${safeToken};if(!t)return;document.cookie='MyUser_session_id='+t+'; path=/; secure; SameSite=Lax';document.cookie='jwt_auth_domain=MyUser; path=/; secure; SameSite=Lax';}catch(e){}})();true;`
+  const safeToken = JSON.stringify(token || '').replace(/</g, '\\u003c')
+  return `(function(){try{if(location.protocol!=='https:'||!/(^|\\.)washpayer\\.com$/i.test(location.hostname)||location.port)return;var t=${safeToken};if(!t)return;document.cookie='MyUser_session_id='+t+'; path=/; secure; SameSite=Lax';document.cookie='jwt_auth_domain=MyUser; path=/; secure; SameSite=Lax';}catch(e){}})();true;`
 }
 
 function buildCheckoutHtml(raw: string, token?: string): string {
@@ -581,8 +579,8 @@ function buildCheckoutHtml(raw: string, token?: string): string {
     .replace(/</g, '\\u003c')
     .replace(/\u2028/g, '\\u2028')
     .replace(/\u2029/g, '\\u2029')
-  const safeToken = JSON.stringify(token || '')
-  return `<!DOCTYPE html><html><head><meta charset="utf-8"/><meta name="referrer" content="unsafe-url"/><meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0"/><style>html,body{margin:0;padding:0;background:#fff;}</style></head><body><div id="htmlContent"></div><script>(function(){try{var t=${safeToken};if(t){try{document.cookie='MyUser_session_id='+t+'; path=/; secure; SameSite=Lax';document.cookie='jwt_auth_domain=MyUser; path=/; secure; SameSite=Lax';}catch(e){}}var el=document.getElementById('htmlContent');if(!el)return;var raw=${payload};var decoded=raw;try{decoded=unescape(raw);}catch(e){}el.innerHTML=decoded;var form=el.querySelector('form')||document.querySelector('form');if(form){setTimeout(function(){try{form.submit();}catch(e){}},80);}}catch(e){}})();</script></body></html>`
+  const safeToken = JSON.stringify(token || '').replace(/</g, '\\u003c')
+  return `<!DOCTYPE html><html><head><meta charset="utf-8"/><meta name="referrer" content="strict-origin-when-cross-origin"/><meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0"/><style>html,body{margin:0;padding:0;background:#fff;}</style></head><body><div id="htmlContent"></div><script>(function(){try{var t=${safeToken};if(t){try{document.cookie='MyUser_session_id='+t+'; path=/; secure; SameSite=Lax';document.cookie='jwt_auth_domain=MyUser; path=/; secure; SameSite=Lax';}catch(e){}}var el=document.getElementById('htmlContent');if(!el)return;var raw=${payload};var decoded=raw;try{decoded=unescape(raw);}catch(e){}el.innerHTML=decoded;var form=el.querySelector('form')||document.querySelector('form');if(form){setTimeout(function(){try{if(new URL(form.action,location.href).protocol==='https:')form.submit();}catch(e){}},80);}}catch(e){}})();</script></body></html>`
 }
 
 function parseIntentDeepLink(target: string): string | null {
@@ -592,12 +590,13 @@ function parseIntentDeepLink(target: string): string | null {
   const frag = hashIndex >= 0 ? rest.slice(hashIndex) : ''
   const scheme = /(?:^|;)scheme=([^;]+)/i.exec(frag)?.[1]
   const fallback = /(?:^|;)S\.browser_fallback_url=([^;]+)/i.exec(frag)?.[1]
-  if (scheme) return `${scheme}://${body}`
+  if (scheme && /^(weixin|wxpay|wechat|alipays)$/i.test(scheme)) return `${scheme}://${body}`
   if (fallback) {
     try {
-      return decodeURIComponent(fallback)
+      const decoded = decodeURIComponent(fallback)
+      return parseWebUrl(decoded)?.protocol === 'https:' ? decoded : null
     } catch {
-      return fallback
+      return null
     }
   }
   return null
@@ -607,10 +606,7 @@ export default function WebViewScreen() {
   const params = useLocalSearchParams<{
     url?: string
     title?: string
-    html?: string
-    baseUrl?: string
-    autoPay?: string
-    paySession?: string
+    checkoutTicket?: string
     geo?: string
     closeOnToken?: string
     afterTokenUrl?: string
@@ -618,25 +614,38 @@ export default function WebViewScreen() {
     afterTokenGeo?: string
     jwxtTarget?: string
   }>()
-  const rawParam = typeof params.url === 'string' ? params.url : ''
-  const url = /^https?%3A/i.test(rawParam) ? decodeURIComponent(rawParam) : rawParam
-  const html = typeof params.html === 'string' ? params.html : ''
-  const baseUrl = typeof params.baseUrl === 'string' ? params.baseUrl : ''
-  const title = typeof params.title === 'string' ? params.title : '网页'
-  const autoPay = params.autoPay === '1'
-  const paySession = params.paySession === '1'
-  const payMode = autoPay || paySession
+  const { token: chargeToken } = useCharge()
+  const ticketId = typeof params.checkoutTicket === 'string' ? params.checkoutTicket : ''
+  const [checkoutEntry, setCheckoutEntry] = useState<{ id: string; ticket: CheckoutTicket | null } | null>(null)
+  const consumedRef = useRef('')
+  useEffect(() => {
+    if (!ticketId || consumedRef.current === ticketId) return
+    consumedRef.current = ticketId
+    setCheckoutEntry({ id: ticketId, ticket: checkoutTickets.consume(ticketId, chargeToken) })
+  }, [ticketId, chargeToken])
+  const checkout = checkoutEntry?.id === ticketId && checkoutEntry.ticket?.owner === chargeToken
+    ? checkoutEntry.ticket : null
+  const rawParam = ticketId ? checkout?.url || '' : typeof params.url === 'string' ? params.url : ''
+  let decodedUrl = rawParam
+  try { if (/^https?%3A/i.test(rawParam)) decodedUrl = decodeURIComponent(rawParam) } catch { decodedUrl = '' }
+  const url = parseWebUrl(decodedUrl)?.toString() || ''
+  const html = checkout?.html || ''
+  const baseUrl = checkout?.baseUrl || ''
+  const title = checkout?.title || (ticketId ? '支付页面' : typeof params.title === 'string' ? params.title : '网页')
+  const autoPay = checkout?.autoPay === true
+  const paySession = Boolean(checkout && !autoPay)
+  const payMode = Boolean(checkout)
   const closeOnToken = params.closeOnToken === '1'
   const afterTokenUrl = typeof params.afterTokenUrl === 'string' ? params.afterTokenUrl : ''
   const afterTokenTitle = typeof params.afterTokenTitle === 'string' ? params.afterTokenTitle : ''
   const afterTokenGeo = params.afterTokenGeo === '1'
-  const jwxtTarget = typeof params.jwxtTarget === 'string' ? params.jwxtTarget : ''
+  const requestedJwxt = typeof params.jwxtTarget === 'string' ? parseWebUrl(params.jwxtTarget) : null
+  const jwxtTarget = requestedJwxt && requestedJwxt.host === '219.138.200.19' && requestedJwxt.pathname.startsWith('/jwglxt/') ? requestedJwxt.toString() : ''
   const wantsLocation =
     params.geo === '1' ||
     title.includes('请假') ||
     /xgxt\.hbeu\.edu\.cn/i.test(url)
   const insets = useSafeAreaInsets()
-  const { token: chargeToken } = useCharge()
   const { loginHbeu, loginEhall, ehallLogged } = useUtility()
   const ehallMarkedRef = useRef(ehallLogged)
   const webRef = useRef<WebView<Record<string, unknown>>>(null)
@@ -664,16 +673,16 @@ export default function WebViewScreen() {
   const [currentTitle, setCurrentTitle] = useState(title)
   const [webDialog, setWebDialog] = useState<WebDialogRequest | null>(null)
   const loadTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const isWashpayerHost = /(^|\.)washpayer\.com$/i.test(host)
+  const isWashpayerHost = isWashpayerUrl(url || baseUrl)
 
   const htmlSource = useMemo(() => {
-    if (!html) return ''
-    return payMode ? buildCheckoutHtml(html, chargeToken || undefined) : html
-  }, [html, payMode, chargeToken])
+    if (!html || !payMode || !isWashpayerUrl(baseUrl)) return ''
+    return buildCheckoutHtml(html, chargeToken || undefined)
+  }, [html, payMode, chargeToken, baseUrl])
 
   const payCookieScript = useMemo(
-    () => buildPayCookieScript(chargeToken || ''),
-    [chargeToken],
+    () => buildPayCookieScript(payMode ? chargeToken || '' : ''),
+    [chargeToken, payMode],
   )
 
   const pageJs = useMemo(() => {
@@ -817,7 +826,8 @@ export default function WebViewScreen() {
     }
     if (target.startsWith('intent://')) {
       const deepLink = parseIntentDeepLink(target)
-      void Linking.openURL(deepLink || target).catch(() => {
+      if (!deepLink) return false
+      void Linking.openURL(deepLink).catch(() => {
         setError('未能打开微信，请确认已安装微信客户端。')
       })
       return false
@@ -830,7 +840,7 @@ export default function WebViewScreen() {
       })
       return false
     }
-    return true
+    return target === 'about:blank' || Boolean(parseWebUrl(target))
   }, [jwxtTarget])
 
   const syncHbeuToken = useCallback(
@@ -848,10 +858,8 @@ export default function WebViewScreen() {
         await loginHbeu(session)
         setTokenSyncing(false)
         if (afterTokenUrl.includes('__HGT_TOKEN__')) {
-          const nextUrl = afterTokenUrl.replace(
-            /__HGT_TOKEN__/g,
-            encodeURIComponent(session.access_token),
-          )
+          const nextUrl = replacePortalToken(afterTokenUrl, session.access_token)
+          if (!nextUrl) { setSyncError('已拒绝向非一卡通服务传递登录凭据。'); return }
           setSyncError(null)
           router.replace({
             pathname: '/webview',
@@ -890,11 +898,11 @@ export default function WebViewScreen() {
         return
       }
       if (data.startsWith('hgt-hbeu-token:')) {
-        void syncHbeuToken(data.slice('hgt-hbeu-token:'.length))
+        if (isHbeuPortalUrl(event.nativeEvent.url)) void syncHbeuToken(data.slice('hgt-hbeu-token:'.length))
         return
       }
       if (data.startsWith('hgt-ehall-logged:')) {
-        syncEhallLogged()
+        if (isEhallLoggedUrl(event.nativeEvent.url)) syncEhallLogged()
         return
       }
       if (data === 'hgt-geo-ok') {
@@ -955,7 +963,7 @@ export default function WebViewScreen() {
             {currentTitle || title}
           </Text>
           <Text style={styles.subtitle} numberOfLines={1}>
-            {host || url}
+            {host || '无有效网页地址'}
           </Text>
         </View>
         <PressableScale
@@ -1011,7 +1019,7 @@ export default function WebViewScreen() {
       ) : null}
 
       <View style={styles.body}>
-        {url || html ? (
+        {url || htmlSource ? (
           wantsLocation && !geoReady ? (
             <View style={styles.center}>
               <ActivityIndicator size="small" color={WEB_ACCENT} />

@@ -15,6 +15,10 @@ export class AlipayError extends Error {
   }
 }
 
+export function isAlipayAvailable(): boolean {
+  return Platform.OS === 'android' && typeof NativeModules.HgtAlipay?.pay === 'function'
+}
+
 export async function payWithAlipay(orderInfo: string): Promise<AlipayResult> {
   if (Platform.OS !== 'android') {
     throw new AlipayError('当前平台暂不支持支付宝支付')

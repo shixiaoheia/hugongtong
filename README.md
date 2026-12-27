@@ -73,7 +73,8 @@ EXPO_PUBLIC_QWEATHER_API_HOST=天气接口 Host  # 可选
 
 - 正式版：GitHub Releases 的 `latest`（tag 形如 `v1.1.1`，正文里写 `versionCode: NN` 与 `SHA-256: …`，附件为 `.apk`），并会参考 `src/config.ts` 的 `UPDATE_BASE_URL` 静态清单。
 - 测试版（版本名带 `-test`）：只查 GitHub 预发布（tag 带 `-test`）。
-- Fork 或二次分发时请把 `src/config.ts` 的 `UPDATE_BASE_URL` 换成自己的地址，或留空关闭。
+- 默认使用上游仓库和原静态清单。Fork 构建时在 `.env.local` 设置 `EXPO_PUBLIC_PROJECT_REPO=owner/repository`，主页、公告读写和 GitHub 更新会一起切换，且默认关闭上游静态清单。可用 `EXPO_PUBLIC_UPDATE_URL` 指定自己的 HTTPS 清单根地址，显式留空则只查 GitHub Releases。
+- 更新包须具有有效版本号和 SHA-256，备用下载源只接受相同版本的同一文件。
 
 ## 目录结构
 
@@ -108,3 +109,12 @@ scripts/         # 图标、签名、WebView 弹窗补丁等脚本
 ## 许可协议
 
 本项目采用 [MIT License](./LICENSE) 开源，版权归 Hiroshi2233 所有。第三方依赖、接口服务及校园品牌名称归各自权利人所有；内嵌字体（思源宋体 / Noto Serif CJK SC）依 SIL Open Font License 1.1 授权。
+一卡通登录通过学校官方统一认证 WebView 获取当前账号令牌；如已过期，请重新同步官方登录态。客户端不再内置 OAuth Basic 客户端凭据。学校服务、校园网及付费业务需要在有权使用的账号和环境中做真机验收。
+
+### Android 支付桥接和自测
+
+- Expo Android prebuild 通过 `plugins/with-alipay.js` 注册 `HgtAlipay`，依赖支付宝官方 Maven SDK `com.alipay.sdk:alipaysdk-android:15.8.43`。只透传服务端返回的订单字符串，不在 APK 内生成签名或配置商户私钥。实际支付以服务端订单状态为准，须由有权使用服务的测试人员在真机上验收。
+- `npm test` 运行离线接口异常、登录凭据迁移、支付页面交接、更新完整性和电表回归测试。测试不访问学校后台、不发送验证码、不创建真实订单。
+- 依赖修复仅采用兼容版本；仍有 Expo、SVG/CSS 解析和 minimatch 相关依赖告警，需等待可兼容版本或上游确认，避免强制跨主版本升级。
+
+课表同步仅使用官方教务 WebView 的会话和课表响应，不再监听表单密码、写入明文网页登录信息或通过 JavaScript bridge 自动保存密码。旧版本遗留的明文网页登录缓存会在已验证的教务页面清理。

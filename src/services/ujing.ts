@@ -53,7 +53,7 @@ export interface UjingWasherModel {
   isDefault?: boolean
 }
 
-export interface UjingWasherProgram {
+export interface UjingDevice {
   deviceId: string
   deviceTypeId: number
   storeId: string
@@ -63,6 +63,9 @@ export interface UjingWasherProgram {
   status: string
   reason: string
   createOrderEnabled: boolean
+}
+
+export interface UjingWasherProgram extends UjingDevice {
   defaultWashModelId: number
   models: UjingWasherModel[]
   /** 设备业务类型：1 洗衣机 / 2 烘干机（下单 body 的 type 字段）。 */
@@ -305,8 +308,11 @@ async function ujingRequest(
       throw new UjingError('响应不是合法 JSON，结果未确认')
     }
     const json = asRecord(decoded)
-    const code = json.code
-    if (typeof code !== 'number') throw new UjingError('响应缺少有效成功码，结果未确认')
+    const code = typeof json.code === 'string' && /^-?\d+$/.test(json.code.trim())
+      ? Number(json.code) : json.code
+    if (typeof code !== 'number' || !Number.isSafeInteger(code)) {
+      throw new UjingError('响应缺少有效成功码，结果未确认')
+    }
     const message = pickString(json, 'message', 'msg')
     if (code !== 0) {
       const accepted = options.acceptCodes?.includes(code) ?? false
@@ -318,7 +324,7 @@ async function ujingRequest(
         )
       }
     }
-    return json
+    return { ...json, code }
   } catch (err) {
     if (err instanceof UjingError) throw err
     if (err instanceof Error && err.name === 'AbortError') {
@@ -391,10 +397,11 @@ async function scanWasherRaw(
   })
 }
 
-export async function scanUjingWasher(
+/** 设备列表只需扫码状态，套餐接口失败不应使已有的状态失效。 */
+export async function scanUjingDevice(
   session: UjingSession,
   rawQr: string,
-): Promise<UjingWasherProgram> {
+): Promise<UjingDevice> {
   const content = rawQr.trim()
   if (!content) throw new UjingError('没有识别到洗衣机设备码')
 
@@ -414,21 +421,31 @@ export async function scanUjingWasher(
   const result = asRecord(asRecord(readData(scanJson)).result)
   const deviceId = pickString(result, 'deviceId')
   if (!deviceId) throw new UjingError('设备响应缺少 deviceId，结果未确认')
-  const deviceTypeId = pickInt(result, 'deviceTypeId')
-  const status = pickString(result, 'status')
-  const reason = pickString(result, 'reason')
-  const createOrderEnabled = pickBool(result, 'createOrderEnabled', true)
-  if (!createOrderEnabled) {
+  return {
+    deviceId,
+    deviceTypeId: pickInt(result, 'deviceTypeId'),
+    storeId: pickString(result, 'storeId'),
+    deviceNo: pickString(result, 'deviceNo'),
+    deviceTypeName: pickString(result, 'deviceTypeName'),
+    storeName: pickString(result, 'storeName'),
+    status: pickString(result, 'status'),
+    reason: pickString(result, 'reason'),
+    createOrderEnabled: pickBool(result, 'createOrderEnabled', false),
+  }
+}
+
+export async function scanUjingWasher(
+  session: UjingSession,
+  rawQr: string,
+  expectedDeviceId?: string,
+): Promise<UjingWasherProgram> {
+  const device = await scanUjingDevice(session, rawQr)
+  if (expectedDeviceId && device.deviceId !== expectedDeviceId) {
+    throw new UjingError('扫码结果与已保存的设备不匹配，请确认设备后重新添加')
+  }
+  if (!device.createOrderEnabled) {
     return {
-      deviceId,
-      deviceTypeId,
-      storeId: '',
-      deviceNo: '',
-      deviceTypeName: '',
-      storeName: '',
-      status,
-      reason,
-      createOrderEnabled: false,
+      ...device,
       defaultWashModelId: 0,
       models: [],
       type: 1,
@@ -437,14 +454,41 @@ export async function scanUjingWasher(
       forceDisinfectant: false,
     }
   }
+  const info = await fetchUjingProgramInfo(session, device.deviceId)
+  const storeId = pickString(info, 'storeId')
+  if (!storeId) throw new UjingError('套餐响应缺少门店信息，结果未确认')
+  return parseUjingProgram(device, info, storeId)
+}
+
+async function fetchUjingProgramInfo(session: UjingSession, deviceId: string) {
   const infoJson = await ujingRequest(session, 'GET', 'app/washer/devices/program/info', {
     appCode: APP_CODE_BUSINESS,
     auth: true,
     query: { deviceId },
   })
   const info = asRecord(readData(infoJson))
-  const storeId = pickString(info, 'storeId')
-  if (!storeId) throw new UjingError('套餐响应缺少门店信息，结果未确认')
+  const returnedId = pickString(info, 'deviceId')
+  if (returnedId && returnedId !== deviceId) throw new UjingError('套餐与扫码设备不匹配，请重新扫码')
+  return info
+}
+
+/** 保存设备时尽量补全名称。仅获取名称失败时仍可显示扫码状态。 */
+export async function describeUjingDevice(session: UjingSession, device: UjingDevice) {
+  if (!device.createOrderEnabled || (device.deviceNo && device.storeName)) return device
+  try {
+    const info = await fetchUjingProgramInfo(session, device.deviceId)
+    return {
+      ...device,
+      deviceNo: pickString(info, 'deviceNo') || device.deviceNo,
+      storeName: pickString(info, 'storeName') || device.storeName,
+    }
+  } catch (err) {
+    if (err instanceof UjingError && err.authInvalid) throw err
+    return device
+  }
+}
+
+function parseUjingProgram(device: UjingDevice, info: Record<string, unknown>, storeId: string): UjingWasherProgram {
   const models: UjingWasherModel[] = []
   const rawModels = info.deviceWashModel
   if (Array.isArray(rawModels)) {
@@ -468,15 +512,12 @@ export async function scanUjingWasher(
     0
   if (!defaultWashModelId && models.length) defaultWashModelId = models[0].id
   return {
-    deviceId,
-    deviceTypeId: deviceTypeId || pickInt(info, 'deviceTypeId'),
+    ...device,
+    deviceTypeId: device.deviceTypeId || pickInt(info, 'deviceTypeId'),
     storeId,
-    deviceNo: pickString(info, 'deviceNo'),
-    deviceTypeName: pickString(info, 'deviceTypeName'),
-    storeName: pickString(info, 'storeName'),
-    status,
-    reason,
-    createOrderEnabled: true,
+    deviceNo: pickString(info, 'deviceNo') || device.deviceNo,
+    deviceTypeName: pickString(info, 'deviceTypeName') || device.deviceTypeName,
+    storeName: pickString(info, 'storeName') || device.storeName,
     defaultWashModelId,
     models,
     type: pickInt(info, 'type') || 1,
@@ -494,7 +535,9 @@ export async function createUjingWasherOrder(
   detergentGearId?: number,
   disinfectantGearId?: number,
 ): Promise<UjingWasherOrder> {
-  if (!program.storeId) throw new UjingError('请先扫描洗衣机并获取套餐')
+  if (!program.createOrderEnabled || !program.storeId || !program.models.some(m => m.id === washModelId)) {
+    throw new UjingError('请先扫描可用的洗衣机并选择有效档位')
+  }
   const type = program.type === 2 ? 2 : 1
   const body: Record<string, unknown> = {
     type,
@@ -629,8 +672,7 @@ export async function startUjingWasherOrder(
   )
   if (json.code === 1703) {
     const data = asRecord(readData(json))
-    const innerCode = pickInt(data, 'errorCode')
-    if (innerCode !== 0) {
+    if (data.errorCode !== 0 && data.errorCode !== '0') {
       throw new UjingError(pickString(data, 'errorMessage') || '启动指令未被服务端受理', '1703')
     }
   }

@@ -1,3 +1,4 @@
+import { checkoutTickets } from '../../services/checkoutTicket'
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type ComponentRef } from 'react'
 import { router, useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router'
 import AsyncStorage from '@react-native-async-storage/async-storage'
@@ -2430,9 +2431,10 @@ function ChargeDeviceSheet({
         onClose()
         router.push({
           pathname: '/webview',
-          params: { url: payUrl, title: '聚合支付', paySession: '1' },
+          params: { checkoutTicket: checkoutTickets.issue({ url: payUrl }, token || '', '聚合支付', false) },
         })
       } else {
+        if (!/^(weixin|wxpay|wechat|alipays):/i.test(payUrl)) throw new Error('支付链接格式不受支持')
         void Linking.openURL(payUrl).catch(() => {
           setError('未能打开校园卡支付页面，请稍后重试。')
         })
@@ -2444,10 +2446,7 @@ function ChargeDeviceSheet({
       router.push({
         pathname: '/webview',
         params: {
-          html: String(pay.checkoutCounterHTML),
-          baseUrl: 'https://www.washpayer.com/user/index.html',
-          title: '聚合支付',
-          paySession: '1',
+          checkoutTicket: checkoutTickets.issue({ html: String(pay.checkoutCounterHTML), baseUrl: 'https://www.washpayer.com/user/index.html' }, token || '', '聚合支付', false),
         },
       })
       return true

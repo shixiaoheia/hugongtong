@@ -1,3 +1,4 @@
+import { checkoutTickets } from '../services/checkoutTicket'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { PressableScale } from './PressableScale'
 import { router } from 'expo-router'
@@ -145,9 +146,10 @@ export function RechargeSheet({
           onDone()
           router.push({
             pathname: '/webview',
-            params: { url: payUrl, title: '微信支付', autoPay: '1' },
+            params: { checkoutTicket: checkoutTickets.issue({ url: payUrl }, token, '微信支付', true) },
           })
         } else {
+          if (!/^(weixin|wxpay|wechat|alipays):/i.test(payUrl)) throw new Error('支付链接格式不受支持')
           void Linking.openURL(payUrl).catch(() => {
             setError('未能打开微信，请确认已安装微信客户端。')
           })
@@ -160,10 +162,7 @@ export function RechargeSheet({
         router.push({
           pathname: '/webview',
           params: {
-            html: String(res.checkoutCounterHTML),
-            baseUrl: 'https://www.washpayer.com',
-            title: '微信支付',
-            autoPay: '1',
+            checkoutTicket: checkoutTickets.issue({ html: String(res.checkoutCounterHTML), baseUrl: 'https://www.washpayer.com' }, token, '微信支付', true),
           },
         })
         return

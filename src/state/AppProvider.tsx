@@ -32,7 +32,6 @@ import {
 import {
   clearJwxtSecrets,
   loadJwxtSecrets,
-  saveJwxtSecrets,
   type CustomLoginSecrets,
   type JwxtLoginSecrets,
 } from '../services/credentials'
@@ -122,8 +121,6 @@ interface AppContextValue {
     meta: {
       url: string
       semester: string
-      username?: string
-      password?: string
     },
   ) => Promise<JwxtSyncResult>
   applyEhallTimetable: (
@@ -233,12 +230,6 @@ export function AppProvider({ children }: { children: ReactNode }) {
     void AsyncStorage.setItem(DATA_KEY, JSON.stringify(data)).catch(() => undefined)
   }, [data, hydrated])
 
-  const persistSecrets = useCallback(async (next: JwxtLoginSecrets) => {
-    secretsRef.current = next
-    setSecrets(next)
-    await saveJwxtSecrets(next).catch(() => undefined)
-  }, [])
-
   const applyResult = useCallback(
     (result: JwxtSyncResult, meta: { url: string; semester: string }) => {
       setData((prev) => {
@@ -276,25 +267,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
       meta: {
         url: string
         semester: string
-        username?: string
-        password?: string
       },
     ) => {
       const result = parseTimetable(parseTimetableText(payloadText))
       applyResult(result, meta)
-      if (meta.username && meta.password) {
-        await persistSecrets({
-          active: 'custom',
-          custom: {
-            url: meta.url,
-            username: meta.username,
-            password: meta.password,
-          },
-        })
-      }
       return result
     },
-    [applyResult, persistSecrets],
+    [applyResult],
   )
 
   const applyEhallTimetable = useCallback(

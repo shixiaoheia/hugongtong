@@ -37,6 +37,7 @@ import {
   Zap,
 } from 'lucide-react-native'
 import type { HbeuAppItem } from './hbeu'
+import { makeHbeuAppUrl, parseWebUrl, pickHbeuWebsite } from '../utils/serviceLinks'
 
 export type ServiceCategory = '常用' | '学习' | '生活' | '办事' | '信息' | '图书馆'
 export type ServiceSource = 'hbeu' | 'ehall' | 'mobile' | 'desktop'
@@ -207,13 +208,14 @@ export const HBEU_APPS_FALLBACK: HbeuAppItem[] = [
 ]
 
 export function toHbeuServiceApps(items: HbeuAppItem[]): ServiceApp[] {
-  const sorted = [...items].sort((a, b) => Number(a.appOrder ?? 999) - Number(b.appOrder ?? 999))
+  const sorted = items.filter((item) => item && typeof item === 'object' && !Array.isArray(item)).sort((a, b) => Number(a.appOrder ?? 999) - Number(b.appOrder ?? 999))
   const result: ServiceApp[] = []
   const seen = new Set<string>()
   for (const item of sorted) {
-    const rawUrl = (item.website || '').trim()
+    if (String(item.flagIsShow ?? '').trim() === '0' || (item.flagIsShow as unknown) === false) continue
+    const rawUrl = pickHbeuWebsite(item)
     if (!rawUrl) continue
-    const code = item.appCode || item.appName
+    const code = typeof item.appCode === 'string' && item.appCode.trim() ? item.appCode.trim() : typeof item.appName === 'string' ? item.appName.trim() : ''
     if (!code || seen.has(code)) continue
     if (/^(electricity|water)/i.test(code) || /电费缴纳|水费/.test(item.appName || '')) continue
     const metaKey = code.startsWith('electricity') ? 'electricity' : code
@@ -221,8 +223,8 @@ export function toHbeuServiceApps(items: HbeuAppItem[]): ServiceApp[] {
     seen.add(code)
     result.push({
       id: `hbeu:${code}`,
-      name: item.appName || meta.desc,
-      desc: item.appDesc?.trim() || meta.desc,
+      name: typeof item.appName === 'string' && item.appName.trim() ? item.appName : meta.desc,
+      desc: typeof item.appDesc === 'string' ? item.appDesc.trim() || meta.desc : meta.desc,
       url: rawUrl,
       icon: meta.icon,
       color: meta.color,
@@ -240,29 +242,8 @@ export function toHbeuServiceApps(items: HbeuAppItem[]): ServiceApp[] {
 export function buildHbeuAppUrl(app: ServiceApp, token?: string | null): string {
   const raw = app.url.trim()
   if (!raw) return ''
-  if (!app.hbeuApp) return raw
-  const chargeMatch = /\/charge\/feeitem\/toAppitem\?.*feeitemid=(\d+)/i.exec(raw)
-  if (chargeMatch) {
-    return `https://hghxyx.hbeu.edu.cn/charge-app/?name=pays&id=${chargeMatch[1]}${
-      token ? `&token=${encodeURIComponent(token)}` : ''
-    }`
-  }
-  let url = raw.startsWith('http')
-    ? raw
-    : `https://hghxyx.hbeu.edu.cn${raw.startsWith('/') ? '' : '/'}${raw}`
-  if (token) {
-    const hashIndex = url.indexOf('#')
-    const base = hashIndex >= 0 ? url.slice(0, hashIndex) : url
-    const hash = hashIndex >= 0 ? url.slice(hashIndex) : ''
-    const params = [
-      `synjones-auth=${encodeURIComponent(token)}`,
-      'loginFrom=h5',
-      'synAccessSource=h5',
-    ]
-    if (app.hbeuApp.bh) params.push(`appId=${app.hbeuApp.bh}`)
-    url = `${base}${base.includes('?') ? '&' : '?'}${params.join('&')}${hash}`
-  }
-  return url
+  if (!app.hbeuApp) return parseWebUrl(raw)?.toString() ?? ''
+  return makeHbeuAppUrl(raw, app.hbeuApp.bh, token)
 }
 
 const EXTRA_APPS: ServiceApp[] = [

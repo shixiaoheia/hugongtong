@@ -1,3 +1,4 @@
+import { parseWebUrl } from '../utils/serviceLinks'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { PressableScale } from '../components/PressableScale'
 import { router } from 'expo-router'
@@ -35,25 +36,25 @@ function isChaoxingSsoBridgeUrl(url: string): boolean {
   return /^https?:\/\/lsp-s\.chaoxing\.com\/login_auth\//i.test(url)
 }
 
-function isLibraryLoggedUrl(url: string): boolean {
+function isLibspUrl(raw: string): boolean {
+  const url = parseWebUrl(raw)
+  return Boolean(url && url.protocol === 'https:' && !url.port && /(^|\.)libsp\.com$/i.test(url.hostname))
+}
+
+function isLibraryLoggedUrl(raw: string): boolean {
+  const url = parseWebUrl(raw)
   if (!url) return false
-  if (/^https?:\/\/(?:i|www|mooc)\.chaoxing\.com/i.test(url)) return true
-  if (
-    /^https?:\/\/[^/]*\.chaoxing\.com/i.test(url) &&
-    !/lsp-s\.chaoxing\.com|passport2?\.chaoxing\.com|login_auth/i.test(url)
-  ) {
-    return true
-  }
-  if (/^https?:\/\/[^/]*\.libsp\.com/i.test(url) && !/\/sso\/login/i.test(url)) {
-    return true
-  }
-  return false
+  const host = url.hostname.toLowerCase()
+  if (isLibspUrl(raw)) return !/\/sso\/login/i.test(url.pathname)
+  return /(^|\.)chaoxing\.com$/.test(host) &&
+    !/^(?:lsp-s|passport2?)\.chaoxing\.com$/.test(host) &&
+    !/login_auth/i.test(url.pathname)
 }
 
 // Runs inside the libsp pages; reports once jwt/jwtHeader cookies really exist.
 const LIBSP_AUTH_PROBE_JS = String.raw`(function(){
   try {
-    if (!/^https?:\/\/[^/]*\.libsp\.com/i.test(location.href)) return;
+    if (location.protocol !== 'https:' || !/(^|\.)libsp\.com$/i.test(location.hostname) || location.port) return;
     if (window.__hgtLibspProbe) return;
     window.__hgtLibspProbe = 1;
     var tries = 0;
@@ -152,7 +153,13 @@ export default function LibraryLoginScreen() {
 
   const armLibspFallback = (ms = 16000) => {
     if (libspTimerRef.current) clearTimeout(libspTimerRef.current)
-    libspTimerRef.current = setTimeout(() => finish(), ms)
+    libspTimerRef.current = setTimeout(() => {
+      if (doneRef.current || libspReadyRef.current) return
+      chaoxingDoneRef.current = false
+      setLoading(false)
+      setSyncNote('尚未确认图书馆登录态')
+      setError('借阅服务登录未确认，请在校园网内重新加载或通过官方页面登录。')
+    }, ms)
   }
 
   const armLibspProbe = () => {
@@ -181,7 +188,7 @@ export default function LibraryLoginScreen() {
     }, 1200)
   }
 
-  const onWebMessage = (event: { nativeEvent: { data: string } }) => {
+  const onWebMessage = (event: { nativeEvent: { data: string; url: string } }) => {
     if (doneRef.current) return
     try {
       const data = JSON.parse(event.nativeEvent.data || '{}') as {
@@ -211,7 +218,7 @@ export default function LibraryLoginScreen() {
         }
         return
       }
-      if (data.type !== 'hgt-libsp-auth' || !data.ok) return
+      if (data.type !== 'hgt-libsp-auth' || !data.ok || !isLibspUrl(event.nativeEvent.url)) return
       if (libspReadyRef.current) return
       libspReadyRef.current = true
       if (libspTimerRef.current) clearTimeout(libspTimerRef.current)
@@ -232,7 +239,7 @@ export default function LibraryLoginScreen() {
       armChaoxingSsoDrive(900)
       return
     }
-    const onLibsp = /^https?:\/\/[^/]*\.libsp\.com/i.test(navUrl)
+    const onLibsp = isLibspUrl(navUrl)
     if (!chaoxingDoneRef.current) {
       if (!nav.loading && isLibraryLoggedUrl(navUrl)) {
         chaoxingDoneRef.current = true
