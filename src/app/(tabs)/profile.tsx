@@ -71,7 +71,7 @@ import { isoDate, parseISODate, weekNumberFor } from '../../utils/date'
 import { isActive } from '../../utils/course'
 import { totalPeriods } from '../../utils/schedule'
 import { splitUpdateNotes } from '../../utils/updateNotes'
-import { APP_NAME, PROJECT_URL } from '../../config'
+import { APP_NAME, PROJECT_REPO, PROJECT_URL } from '../../config'
 import type { ThemeColors } from '../../theme'
 
 function formatTime(timestamp: number | null): string {
@@ -860,7 +860,7 @@ function ProfileScreen() {
             <PressableScale
               onPress={() => {
                 void Linking.openURL(PROJECT_URL).catch(() => {
-                  appAlert('无法打开链接', '请检查网络后重试，或手动访问 GitHub 搜索 Hiroshi2233/hugongtong。')
+                  appAlert('无法打开链接', `请检查网络后重试，或手动访问 GitHub 搜索 ${PROJECT_REPO}。`)
                 })
               }}
               style={[
@@ -874,7 +874,7 @@ function ProfileScreen() {
               <View style={{ flex: 1, minWidth: 0 }}>
                 <Text style={styles.rowLabel}>项目主页</Text>
                 <Text style={styles.rowSub} numberOfLines={1}>
-                  GitHub 开源仓库 · Hiroshi2233/hugongtong
+                  GitHub 开源仓库 · {PROJECT_REPO}
                 </Text>
               </View>
               <ChevronRight size={15} color={colors.subtle} />

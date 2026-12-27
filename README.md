@@ -73,7 +73,8 @@ EXPO_PUBLIC_QWEATHER_API_HOST=天气接口 Host  # 可选
 
 - 正式版：GitHub Releases 的 `latest`（tag 形如 `v1.1.1`，正文里写 `versionCode: NN` 与 `SHA-256: …`，附件为 `.apk`），并会参考 `src/config.ts` 的 `UPDATE_BASE_URL` 静态清单。
 - 测试版（版本名带 `-test`）：只查 GitHub 预发布（tag 带 `-test`）。
-- 本 Fork 的更新与公告使用 `shixiaoheia/hugongtong`；原作者及许可保持不变。可通过 `EXPO_PUBLIC_UPDATE_URL` 配置自己的 HTTPS 静态清单，留空则仅查询本仓库 Releases。更新包须具有有效版本号和 SHA-256，镜像源仅可提供相同版本的同一文件。尚未发布 Release 时不会自动安装上游安装包。
+- 默认使用上游仓库和原静态清单。Fork 构建时在 `.env.local` 设置 `EXPO_PUBLIC_PROJECT_REPO=owner/repository`，主页、公告读写和 GitHub 更新会一起切换，且默认关闭上游静态清单。可用 `EXPO_PUBLIC_UPDATE_URL` 指定自己的 HTTPS 清单根地址，显式留空则只查 GitHub Releases。
+- 更新包须具有有效版本号和 SHA-256，备用下载源只接受相同版本的同一文件。
 
 ## 目录结构
 

@@ -5,6 +5,30 @@ import { requestText, RequestTimeoutError } from '../src/utils/http.ts'
 import { isHbeuPortalUrl, isEhallLoggedUrl, isWashpayerUrl, makeHbeuAppUrl, pickHbeuWebsite, replacePortalToken, parseWebUrl } from '../src/utils/serviceLinks.ts'
 import { isSameRelease, isValidReleaseIdentity, normalizeUpdateSha256, isGithubReleaseAsset } from '../src/utils/updateIntegrity.ts'
 
+test('upstream builds keep their channels and a fork never inherits upstream downloads', async (t) => {
+  const keys = ['EXPO_PUBLIC_PROJECT_REPO', 'EXPO_PUBLIC_UPDATE_URL']
+  for (const key of keys) {
+    const original = process.env[key]
+    t.after(() => {
+      if (original === undefined) delete process.env[key]
+      else process.env[key] = original
+    })
+    delete process.env[key]
+  }
+  const upstream = await import('../src/config.ts?upstream')
+  assert.equal(upstream.PROJECT_REPO, 'Hiroshi2233/hugongtong')
+  assert.match(upstream.UPDATE_BASE_URL, /^https:\/\/hugongtong-update-.*\.qoder\.zone$/)
+  process.env.EXPO_PUBLIC_UPDATE_URL = ''
+  assert.equal((await import('../src/config.ts?github-only')).UPDATE_BASE_URL, '')
+  delete process.env.EXPO_PUBLIC_UPDATE_URL
+  process.env.EXPO_PUBLIC_PROJECT_REPO = ' another/fork '
+  const fork = await import('../src/config.ts?fork')
+  assert.equal(fork.PROJECT_URL, 'https://github.com/another/fork')
+  assert.equal(fork.UPDATE_BASE_URL, '')
+  process.env.EXPO_PUBLIC_PROJECT_REPO = 'owner/..'
+  await assert.rejects(import('../src/config.ts?invalid'), /owner\/repository/)
+})
+
 test('directory fallback accepts alternate website field', () => {
   assert.equal(pickHbeuWebsite({website:'javascript:alert(1)',webAppWebsite:'/service'}),'https://hghxyx.hbeu.edu.cn/service')
   assert.equal(pickHbeuWebsite({website:'',webAppWebsite:'https://example.com/menu'}),'https://example.com/menu')
