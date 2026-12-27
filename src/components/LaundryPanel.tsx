@@ -224,7 +224,7 @@ export function LaundryView({ refreshKey }: { refreshKey: number }) {
           const ok =
             device.provider === 'ujing'
               ? await current.ujingScan(text, device.deviceId)
-              : await current.shScan(text)
+              : await current.shScan(text, device)
           if (!ok) return
           setSheetDevice(device)
           setDeviceSheetOpen(true)
@@ -244,7 +244,7 @@ export function LaundryView({ refreshKey }: { refreshKey: number }) {
       const ok =
         device.provider === 'ujing'
           ? await current.ujingScan(stored, device.deviceId)
-          : await current.shScan(stored)
+          : await current.shScan(stored, device)
       if (!ok) return
       setSheetDevice(device)
       setDeviceSheetOpen(true)
@@ -1019,7 +1019,7 @@ function UjingOrderCard() {
       ) : null}
 
       <View style={styles.actionRow}>
-        {order.status === 'pending' || order.status === '10' ? (
+        {(order.status === 'pending' || order.status === '10') && !order.paid ? (
           <>
             <ActionButton
               label="支付宝支付"
@@ -1076,6 +1076,13 @@ function UjingOrderCard() {
               onPress={() => void L.ujingRefreshOrder()}
             />
           </>
+        ) : active ? (
+          <ActionButton
+            label="刷新订单"
+            tone="soft"
+            loading={busy === 'refresh'}
+            onPress={() => void L.ujingRefreshOrder()}
+          />
         ) : (
           <ActionButton label="清除记录" tone="soft" onPress={() => L.ujingClearOrder()} />
         )}

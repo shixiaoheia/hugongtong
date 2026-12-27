@@ -8,6 +8,7 @@ const cache = new Map()
 const stubs = {
   'expo-crypto': {},
   'expo-secure-store': {},
+  '@react-native-async-storage/async-storage': {},
   'expo/fetch': { fetch: (...args) => global.fetch(...args) },
   'lucide-react-native': new Proxy({}, {get:()=>()=>null}),
 }
@@ -34,6 +35,33 @@ const Q=load('src/services/qzhq')
 const A=load('src/services/apps')
 const T=load('src/utils/checkoutTicket')
 const U=load('src/services/ujing')
+const S=load('src/services/shehuitong')
+
+test('Shehuitong does not treat string false or zero as permission to operate', async () => {
+  const session = {cookies:{}}
+  response = () => ({code:'0',data:{Pos:{ID:2,Active:'0'},Active:'false',StartStatus:'0',StopStatus:'false'}})
+  assert.equal((await S.scanShehuitongPos(session,'qr')).pos.active,false)
+  assert.equal((await S.fetchShehuitongQuote(session,1,2,3)).active,false)
+  const line = await S.fetchShehuitongOrderLineStatus(session,'a')
+  assert.equal(line.startStatus,false)
+  assert.equal(line.stopStatus,false)
+  response = () => ({code:0,data:{StartStatus:'1',StopStatus:true}})
+  assert.equal((await S.fetchShehuitongOrderLineStatus(session,'a')).startStatus,true)
+})
+test('Shehuitong rejects stale order data and accepts nested order details', async () => {
+  const session = {cookies:{}}
+  response = () => ({code:0,data:{Serial:'b',State:2}})
+  await assert.rejects(S.fetchShehuitongOrder(session,'a'), /不匹配/)
+  await assert.rejects(S.fetchShehuitongOrderLineStatus(session,'a'), /不匹配/)
+  response = () => ({code:0,data:{State:{ID:'invalid'}}})
+  await assert.rejects(S.fetchShehuitongOrder(session,'a'), /缺少状态/)
+  response = () => ({code:0,data:{Order:{Serial:'a',State:'3'}}})
+  assert.equal((await S.fetchShehuitongOrder(session,'a')).stateId,3)
+  const order = {serial:'a',posId:1}
+  assert.throws(() => S.resolveWashPosition(order,{orderSerial:'a',posId:2}), /不匹配/)
+  assert.throws(() => S.resolveWashPosition(order,{orderSerial:'b',posId:1}), /不匹配/)
+  assert.equal(S.resolveWashPosition(order,null,2),1)
+})
 
 test('Ujing status refresh does not depend on the program endpoint', async () => {
   const calls = []
@@ -61,6 +89,30 @@ test('Ujing retains busy washer metadata and never offers a program for it', asy
   assert.equal(program.createOrderEnabled,false)
   assert.deepEqual(program.models,[])
   await assert.rejects(U.createUjingWasherOrder({token:'mock'},program,1), /有效档位/)
+})
+test('Ujing forwards only an available model for the scanned device', async () => {
+  const session = {token:'mock'}
+  let sent
+  response = (url,init) => {
+    if (url.endsWith('/scanWasherCode')) {
+      return {code:0,data:{result:{deviceId:'washer',deviceNo:'3',createOrderEnabled:true}}}
+    }
+    if (url.endsWith('/orders/create')) {
+      sent = JSON.parse(init.body)
+      return {code:0,data:{orderId:'order'}}
+    }
+    return {code:0,data:{storeId:'store',deviceWashModel:[
+      {workModelId:4,hide:true},{workModelId:7,basePrice:300},
+    ]}}
+  }
+  const program = await U.scanUjingWasher(session,'qr','washer')
+  assert.equal(program.deviceNo,'3')
+  await assert.rejects(U.createUjingWasherOrder(session,program,4), /有效档位/)
+  assert.equal(sent,undefined)
+  const order = await U.createUjingWasherOrder(session,program,7)
+  assert.equal(order.orderId,'order')
+  assert.equal(sent.deviceId,'washer')
+  assert.equal(sent.deviceWashModelId,7)
 })
 test('Ujing rejects missing or malformed acceptance codes and mismatched devices', async () => {
   for (const errorCode of [undefined, null, false, '', '0oops', 0.1, 1]) {
@@ -146,4 +198,123 @@ test('timetable sync reads official session without storing or forwarding passwo
   assert.doesNotMatch(script,/localStorage\.setItem|captured\.p|password:/)
   assert.equal(scripts.buildCaptureScript,undefined)
   assert.equal(scripts.buildAutoLoginScript,undefined)
+})
+
+// Exercise the provider callbacks without mounting a native view. Each render reuses
+// the same state and refs. Initialization, persistence effects and timers stay off.
+function laundryHarness(ujing, shehuitong, delay = resolve => resolve()) {
+  const slots = []
+  let index
+  const hooks = {
+    createContext: () => ({}),
+    useCallback: fn => fn,
+    useMemo: fn => fn(),
+    useEffect: () => {},
+    useRef(initial) {
+      const i = index++
+      return slots[i] ??= {current:initial}
+    },
+    useState(initial) {
+      const i = index++
+      if (!(i in slots)) slots[i] = initial
+      return [slots[i], next => {
+        slots[i] = typeof next === 'function' ? next(slots[i]) : next
+      }]
+    },
+  }
+  const modules = {
+    react: hooks,
+    'react/jsx-runtime': {jsx: (_, props) => props.value},
+    '@react-native-async-storage/async-storage': {removeItem: async () => {}},
+    '../services/ujing': {...U, ...ujing},
+    '../services/shehuitong': {...S, ...shehuitong},
+    '../services/alipay': {
+      isAlipayAvailable: () => true,
+      payWithAlipay: async () => ({resultStatus:'9000'}),
+    },
+  }
+  const fileName = path.join(root, 'src/state/LaundryProvider.tsx')
+  const code = ts.transpileModule(fs.readFileSync(fileName,'utf8'), {
+    fileName,
+    compilerOptions: {jsx:ts.JsxEmit.ReactJSX, module:ts.ModuleKind.CommonJS, target:ts.ScriptTarget.ES2022, esModuleInterop:true},
+  }).outputText
+  const exports = {}
+  new Function('require','exports','setTimeout',code)(id => modules[id], exports, delay)
+  return () => {
+    index = 0
+    return exports.LaundryProvider({})
+  }
+}
+
+test('logout during payment confirmation cancels auto-start and stale writes', async () => {
+  const writes = []
+  let starts = 0, payments = 0, delays = 0
+  const order = {orderId:'a', status:'10'}
+  const render = laundryHarness({
+    loginUjing: async () => ({token:'mock'}),
+    saveUjingSession: async session => writes.push(session.token),
+    clearUjingSession: async () => writes.push('logout'),
+    scanUjingWasher: async () => ({deviceId:'d'}),
+    createUjingWasherOrder: async () => order,
+    fetchUjingWasherOrder: async () => payments ? {...order, status:'20'} : order,
+    getUjingPaymentOrderInfo: async () => { payments++; return 'mock' },
+    startUjingWasherOrder: async () => { starts++; return {...order, status:'21'} },
+  }, {}, async resolve => {
+    if (++delays === 2) await render().ujingLogout()
+    resolve()
+  })
+  await render().ujingLogin('mock','mock')
+  await render().ujingScan('mock')
+  await render().ujingCreateOrder(1)
+  const view = render()
+  await Promise.all([view.ujingPayOrder(), view.ujingPayOrder()])
+  assert.equal(payments,1)
+  assert.equal(delays,2)
+  assert.equal(starts,0)
+  assert.equal(render().ujingOrder,null)
+  assert.equal(render().ujingSession,null)
+  assert.equal(writes.at(-1),'logout')
+})
+
+test('late wallet refresh cannot restore a logged-out Shehuitong session', async () => {
+  let finish, writes = 0
+  const render = laundryHarness({}, {
+    loginShehuitong: async () => ({phone:'mock',cookies:{}}),
+    resolveShehuitongSitePurse: () => new Promise(resolve => { finish = resolve }),
+    clearShehuitongSession: async () => {},
+    saveShehuitongSession: async () => { writes++ },
+  })
+  await render().shLogin('mock','mock')
+  const refresh = render().shRefreshBalance()
+  await render().shLogout()
+  finish()
+  await refresh
+  assert.equal(render().shSession,null)
+  assert.equal(writes,1)
+})
+
+test('a late device lookup cannot overwrite a manual name or restore a removed washer', async () => {
+  let resolveScan
+  const device = {deviceId:'washer', createOrderEnabled:true, deviceNo:'', storeName:''}
+  const render = laundryHarness({
+    loginUjing: async () => ({token:'mock'}),
+    saveUjingSession: async () => {},
+    scanUjingDevice: async () => device.deviceNo ? new Promise(resolve => { resolveScan = resolve }) : device,
+    describeUjingDevice: async () => device,
+  }, {})
+  const view = render()
+  await view.ujingLogin('mock','mock')
+  const saved = await view.addUjingDevice('qr')
+  await view.renameSavedDevice(saved.id,'My washer')
+  device.storeName = 'Store'
+  device.deviceNo = '3'
+  const first = view.refreshSavedDevices(true)
+  resolveScan(device)
+  await first
+  assert.equal(render().savedDevices[0].name,'My washer')
+  const refresh = view.refreshSavedDevices(true)
+  await view.removeSavedDevice(saved.id)
+  resolveScan(device)
+  await refresh
+  assert.equal(render().deviceStatuses[saved.id],undefined)
 })
