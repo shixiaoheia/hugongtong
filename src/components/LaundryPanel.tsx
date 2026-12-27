@@ -223,7 +223,7 @@ export function LaundryView({ refreshKey }: { refreshKey: number }) {
           const current = laundryRef.current
           const ok =
             device.provider === 'ujing'
-              ? await current.ujingScan(text)
+              ? await current.ujingScan(text, device.deviceId)
               : await current.shScan(text)
           if (!ok) return
           setSheetDevice(device)
@@ -243,7 +243,7 @@ export function LaundryView({ refreshKey }: { refreshKey: number }) {
       const current = laundryRef.current
       const ok =
         device.provider === 'ujing'
-          ? await current.ujingScan(stored)
+          ? await current.ujingScan(stored, device.deviceId)
           : await current.shScan(stored)
       if (!ok) return
       setSheetDevice(device)

@@ -5,7 +5,12 @@ const path = require('node:path')
 const ts = require('typescript')
 const root = path.resolve(__dirname,'..')
 const cache = new Map()
-const stubs = { 'expo-crypto': {}, 'lucide-react-native': new Proxy({}, {get:()=>()=>null}) }
+const stubs = {
+  'expo-crypto': {},
+  'expo-secure-store': {},
+  'expo/fetch': { fetch: (...args) => global.fetch(...args) },
+  'lucide-react-native': new Proxy({}, {get:()=>()=>null}),
+}
 let response
 const originalFetch = global.fetch
 global.fetch = async (url, init) => {
@@ -28,6 +33,49 @@ const W=load('src/services/washpayer')
 const Q=load('src/services/qzhq')
 const A=load('src/services/apps')
 const T=load('src/utils/checkoutTicket')
+const U=load('src/services/ujing')
+
+test('Ujing status refresh does not depend on the program endpoint', async () => {
+  const calls = []
+  response = url => {
+    calls.push(url)
+    return {code:'0',data:{result:{deviceId:'washer',createOrderEnabled:'1',deviceNo:3}}}
+  }
+  const device = await U.scanUjingDevice({token:'mock'}, 'code')
+  assert.equal(device.deviceNo, '3')
+  assert.equal(device.createOrderEnabled, true)
+  assert.deepEqual(calls, [U.UJING_BASE + 'devices/scanWasherCode'])
+  await assert.rejects(U.scanUjingWasher({token:'mock'}, 'code', 'other'), /不匹配/)
+  response = () => ({code:500})
+  assert.equal(await U.describeUjingDevice({token:'mock'}, device), device)
+  response = () => ({code:401})
+  await assert.rejects(U.describeUjingDevice({token:'mock'}, device), e => e.authInvalid)
+})
+test('Ujing retains busy washer metadata and never offers a program for it', async () => {
+  response = () => ({code:0,data:{result:{
+    deviceId:'washer',createOrderEnabled:false,storeName:'A',deviceNo:'2',reason:'busy',
+  }}})
+  const program = await U.scanUjingWasher({token:'mock'}, 'code')
+  assert.equal(program.storeName,'A')
+  assert.equal(program.deviceNo,'2')
+  assert.equal(program.createOrderEnabled,false)
+  assert.deepEqual(program.models,[])
+  await assert.rejects(U.createUjingWasherOrder({token:'mock'},program,1), /有效档位/)
+})
+test('Ujing rejects missing or malformed acceptance codes and mismatched devices', async () => {
+  for (const errorCode of [undefined, null, false, '', '0oops', 0.1, 1]) {
+    response = url => url.includes('/control/start')
+      ? {code:1703,data:{errorCode}} : {code:0,data:{status:21}}
+    await assert.rejects(U.startUjingWasherOrder({token:'mock'},'order'), /受理/)
+  }
+  response = url => url.includes('/control/start')
+    ? {code:'1703',data:{errorCode:'0'}} : {code:0,data:{status:21}}
+  assert.equal((await U.startUjingWasherOrder({token:'mock'},'order')).status,'21')
+  response = url => url.includes('/scanWasherCode')
+    ? {code:0,data:{result:{deviceId:'first',createOrderEnabled:true}}}
+    : {code:0,data:{deviceId:'other',storeId:'store'}}
+  await assert.rejects(U.scanUjingWasher({token:'mock'}, 'code'), /不匹配/)
+})
 test('HBEU rejects empty user when card query fails',async()=>{
   response=url=>url.includes('/berserker-base/user')?{code:200,data:{}}:{code:500,msg:'mock failure'}
   await assert.rejects(H.sessionFromAccessToken('mock-token'),/无法验证/)

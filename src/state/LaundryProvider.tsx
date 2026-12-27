@@ -32,13 +32,13 @@ function errorMessage(err: unknown, fallback: string): string {
 }
 
 /** 「门店 · N号机」：U净 program/info 里拿得到才有值 */
-function ujingDeviceAutoName(program: U.UjingWasherProgram): string {
+function ujingDeviceAutoName(program: U.UjingDevice): string {
   return [program.storeName, program.deviceNo ? `${program.deviceNo}号机` : '']
     .filter(Boolean)
     .join(' · ')
 }
 
-function ujingFallbackName(program: U.UjingWasherProgram): string {
+function ujingFallbackName(program: U.UjingDevice): string {
   const id = program.deviceId || ''
   const short = id.length > 8 ? `${id.slice(0, 6)}…` : id
   return `U净洗衣机 ${program.deviceNo || short}`
@@ -95,7 +95,7 @@ interface LaundryContextValue {
   ujingSendCode: (mobile: string) => Promise<void>
   ujingLogin: (mobile: string, code: string) => Promise<void>
   ujingLogout: () => Promise<void>
-  ujingScan: (rawQr: string) => Promise<boolean>
+  ujingScan: (rawQr: string, expectedDeviceId?: string) => Promise<boolean>
   ujingCreateOrder: (washModelId: number) => Promise<void>
   ujingRefreshOrder: () => Promise<void>
   ujingPayOrder: () => Promise<void>
@@ -332,7 +332,7 @@ export function LaundryProvider({ children }: { children: ReactNode }) {
   }, [clearUjingState])
 
   const ujingScan = useCallback(
-    async (rawQr: string): Promise<boolean> => {
+    async (rawQr: string, expectedDeviceId?: string): Promise<boolean> => {
       const session = ujingSessionRef.current
       if (!session) {
         setUjingError('请先登录 U净账号。')
@@ -341,7 +341,7 @@ export function LaundryProvider({ children }: { children: ReactNode }) {
       setUjingBusy('scan')
       setUjingError(null)
       try {
-        const program = await U.scanUjingWasher(session, rawQr)
+        const program = await U.scanUjingWasher(session, rawQr, expectedDeviceId)
         setUjingProgram(program)
         await U.saveUjingSession(session)
         return true
@@ -993,7 +993,10 @@ export function LaundryProvider({ children }: { children: ReactNode }) {
     async (rawQr: string, name?: string): Promise<SavedLaundryDevice> => {
       const session = ujingSessionRef.current
       if (!session) throw new U.UjingError('请先登录 U净账号。')
-      const program = await U.scanUjingWasher(session, rawQr)
+      const scanned = await U.scanUjingDevice(session, rawQr)
+      if (session !== ujingSessionRef.current) throw new U.UjingError('账号已切换，请重新扫码。')
+      const program = await U.describeUjingDevice(session, scanned)
+      if (session !== ujingSessionRef.current) throw new U.UjingError('账号已切换，请重新扫码。')
       const id = `ujing:${program.deviceId}`
       const autoName = ujingDeviceAutoName(program)
       const manualName = name?.trim()
@@ -1008,12 +1011,12 @@ export function LaundryProvider({ children }: { children: ReactNode }) {
         id,
         provider: 'ujing',
         name: resolvedName,
-        autoNamed: manualName ? false : !autoName,
+        autoNamed: !manualName && existing?.autoNamed !== false,
         rawQr: rawQr.trim(),
         addedAt: existing?.addedAt ?? Date.now(),
         deviceId: program.deviceId,
-        deviceNo: program.deviceNo,
-        location: program.storeName || program.deviceTypeName,
+        deviceNo: program.deviceNo || existing?.deviceNo,
+        location: program.storeName || existing?.location || program.deviceTypeName,
       }
       const next = existing
         ? savedDevicesRef.current.map((item) => (item.id === id ? device : item))
@@ -1083,7 +1086,7 @@ export function LaundryProvider({ children }: { children: ReactNode }) {
       const trimmed = name.trim().slice(0, 30)
       if (!trimmed) return
       const next = savedDevicesRef.current.map((item) =>
-        item.id === id ? { ...item, name: trimmed } : item,
+        item.id === id && item.name !== trimmed ? { ...item, name: trimmed, autoNamed: false } : item,
       )
       commitSavedDevices(next)
     },
@@ -1112,10 +1115,16 @@ export function LaundryProvider({ children }: { children: ReactNode }) {
     refreshingDevicesRef.current = true
     try {
       for (const device of list) {
+        if (!savedDevicesRef.current.includes(device)) continue
         const previous = deviceStatusesRef.current[device.id]
         try {
-          if (device.provider === 'ujing' && uSession) {
-            const program = await U.scanUjingWasher(uSession, device.rawQr)
+          if (device.provider === 'ujing' && uSession && uSession === ujingSessionRef.current) {
+            const program = await U.scanUjingDevice(uSession, device.rawQr)
+            if (uSession !== ujingSessionRef.current || !savedDevicesRef.current.includes(device)) continue
+            if (device.deviceId && program.deviceId !== device.deviceId) {
+              setDeviceStatus(device.id, { statusText: '设备不匹配，请重新添加', tone: 'grey', updatedAt: Date.now() })
+              continue
+            }
             setDeviceStatus(device.id, {
               statusText: program.createOrderEnabled
                 ? program.reason || '空闲可用'
@@ -1124,8 +1133,10 @@ export function LaundryProvider({ children }: { children: ReactNode }) {
               updatedAt: Date.now(),
             })
             // 之前没拿到设备名（只剩哈希串）的，补全成「门店 · N号机」
-            if (device.autoNamed) {
-              const autoName = ujingDeviceAutoName(program)
+            if (device.autoNamed && (!device.deviceNo || !device.location)) {
+              const details = await U.describeUjingDevice(uSession, program)
+              if (uSession !== ujingSessionRef.current || !savedDevicesRef.current.includes(device)) continue
+              const autoName = ujingDeviceAutoName(details)
               if (autoName) {
                 commitSavedDevices(
                   savedDevicesRef.current.map((item) =>
@@ -1133,17 +1144,17 @@ export function LaundryProvider({ children }: { children: ReactNode }) {
                       ? {
                           ...item,
                           name: autoName,
-                          autoNamed: false,
-                          deviceNo: program.deviceNo || item.deviceNo,
-                          location: program.storeName || item.location,
+                          deviceNo: details.deviceNo || item.deviceNo,
+                          location: details.storeName || item.location,
                         }
                       : item,
                   ),
                 )
               }
             }
-          } else if (device.provider === 'shehuitong' && sSession) {
+          } else if (device.provider === 'shehuitong' && sSession && sSession === shSessionRef.current) {
             const { pos } = await S.scanShehuitongPos(sSession, device.rawQr)
+            if (sSession !== shSessionRef.current || !savedDevicesRef.current.includes(device)) continue
             setDeviceStatus(device.id, {
               statusText: pos.active ? '空闲可用' : pos.unactiveDesc || '暂停使用',
               tone: pos.active ? 'green' : 'amber',
@@ -1151,10 +1162,12 @@ export function LaundryProvider({ children }: { children: ReactNode }) {
             })
           }
         } catch (err) {
+          if (!savedDevicesRef.current.includes(device)) continue
+          if (device.provider === 'ujing' ? uSession !== ujingSessionRef.current : sSession !== shSessionRef.current) continue
           // 会话过期这类问题交给上层提示；偶发失败时保留上一次已知状态，不要一直显示「状态未知」
           if (err instanceof U.UjingError && err.authInvalid && device.provider === 'ujing') {
             await clearUjingState(err.message || 'U净登录已过期，请重新登录。')
-            return
+            continue
           }
           if (!previous) {
             setDeviceStatus(device.id, {
